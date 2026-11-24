@@ -48,6 +48,10 @@ Usage: ./run.sh sim [flags]
   --dual-hand    left hand sets the TCP orientation, closed fist freezes it
   --swap-hands   swap the left and right hand assignment
   --dry-run      track and compute targets without connecting to the robot
+
+Keys in the video window:
+  q / Esc        quit (the gripper/suction is turned off on exit)
+  e              re-enable the arm after an error (the bridge shows HALTED until then)
 EOF
 }
 
