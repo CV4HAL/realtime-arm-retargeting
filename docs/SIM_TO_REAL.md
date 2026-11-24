@@ -10,10 +10,11 @@ for both **Linux/macOS** (bash) and **Windows** (PowerShell).
 > repo or the SDK, so each one below says **how to find it** instead of giving a number.
 
 > **Safety fixes (CV4HAL-00, Nov 2026):** (1) `shutdown()` now turns the gripper/suction
-> off on every exit; (2) after any robot error the bridge stops sending commands and shows
-> `HALTED <code>/<error> - press E to re-enable`: it never re-enables by itself. Pressing E
-> re-enables and resynchronises with the arm's real pose, so it moves on smoothly, without a
-> jump. **Still open:** no controller-side speed or workspace limits. Only run with someone
+> off on every exit; (2) after any robot error the bridge stops sending motion commands and
+> shows `HALTED <code>/<error> - press E to re-enable`: it never re-enables by itself. A fresh
+> press of E, at least half a second after the halt, re-enables and resynchronises with the
+> arm's real pose, so it moves on smoothly, without a jump. Holding E down does not count as
+> pressing it again. The gripper/suction still follows the index pinch while halted. **Still open:** no controller-side speed or workspace limits. Only run with someone
 > at the e-stop and section 3 fully ticked.
 
 ## Command reference
@@ -76,7 +77,7 @@ Pass the arm's IP on the command line. Don't change the default `--ip` in the co
 ```
 
 The IP flows `args.ip` (`sim_bridge.py:337`) -> `RobotLink.__init__` -> `XArmAPI(self.ip)`
-(`sim_bridge.py:158`). Everything else (the Docker container, `./run.sh sim-up`) is only
+(`RobotLink.connect()`). Everything else (the Docker container, `./run.sh sim-up`) is only
 for the simulator.
 
 Other places in the code marked with `# SIM-TO-REAL:` (comments only, nothing to change
@@ -84,11 +85,11 @@ yet, but each matters on the real arm):
 
 | Line | Why it matters |
 |---|---|
-| `sim_bridge.py:156` | `XArmAPI(self.ip)` opens a connection to the physical controller. |
-| `sim_bridge.py:166` | `prepare()` enables motors. Add reduced mode / speed / boundary limits here (see section 3). |
-| `sim_bridge.py:179` | `go_home()` moves the arm right after connecting, at `HOME_SPEED_DEG_S`. |
-| `sim_bridge.py:188` | `start_servo()` enters servo mode (`set_mode(1)`); step limits are `MAX_STEP_MM` / `MAX_ANGLE_STEP_DEG`. |
-| `sim_bridge.py:224` | `set_servo_cartesian(...)` is the call that moves the arm. |
+| `RobotLink.connect()` | `XArmAPI(self.ip)` opens a connection to the physical controller. |
+| `RobotLink.prepare()` | Enables motors. Add reduced mode / speed / boundary limits here (see section 3). |
+| `RobotLink.go_home()` | Moves the arm right after connecting, at `HOME_SPEED_DEG_S`. |
+| `RobotLink.start_servo()` | Enters servo mode (`set_mode(1)`); step limits are `MAX_STEP_MM` / `MAX_ANGLE_STEP_DEG`. |
+| `RobotLink.servo_loop()` | `set_servo_cartesian(...)` is the call that moves the arm; on any error it stops sending and the link is HALTED. |
 | `RobotLink.recover()` | Manual re-enable, only after the operator presses E: clears the error, re-enables motion and resyncs the command to the real pose. |
 | `RobotLink.shutdown()` | Turns the gripper/suction off (`stop_lite6_gripper(sync=False)`), then `set_state(4)`. It does not replace the physical e-stop. |
 
@@ -181,7 +182,7 @@ the gripper. Watch the overlay status; anything other than
 | Wrong direction or big wrist twists | Arm folded or near reach limit. Use more space; try `--swap-hands` if L/R is reversed. |
 | Suction keeps running after exit | Should not happen since CV4HAL-00. Turn it off in Studio or press reset, and check the console for a `[safety] stop_lite6_gripper` message. |
 | Overlay shows `HALTED <code>/<code> - press E to re-enable` | The arm reported an error and the bridge stopped sending commands. Read the code in UFACTORY Studio or with `arm.get_err_warn_code(show=True)` and consult the UFACTORY manual. Fix the cause, then press E. Nothing retries automatically. |
-| Overlay shows `HALTED re-enable failed ...` | Re-enabling did not work (e-stop still pressed, error not cleared). Fix it in Studio and press E again, or quit and restart. |
+| Overlay shows `HALTED re-enable failed (<error>) - press E` | Re-enabling did not leave the arm ready: the error is still there, or the arm is still stopped (e-stop pressed). The console shows the codes. Fix it in Studio and press E again, or quit and restart. |
 | Arm does not move but no error | Motion not enabled, wrong mode/state, or the e-stop is engaged. Check Studio, then `prepare()` / `start_servo()` order. |
 | Arm stops after a collision or e-stop | Expected: the bridge is HALTED. Release the e-stop, check the cell, put the operator in a neutral posture and press E. |
 | Jittery or too-fast motion | Lower `MAX_STEP_MM`, `MAX_ANGLE_STEP_DEG` and `EMA_ALPHA`/rate; improve lighting for tracking. |
