@@ -85,6 +85,25 @@ def test_reenable_runs_once_and_resyncs_to_the_real_pose(monkeypatch):
     assert angle_err.max() <= sim_bridge.MAX_ANGLE_STEP_DEG + 1e-9
 
 
+def test_no_catch_up_burst_after_a_slow_reenable(monkeypatch):
+    """recover() talks to the controller and takes time. The servo loop must not then send the
+    missed ticks back-to-back to catch up: each command is <= 8 mm, but a burst moves the arm
+    faster than 8 mm per period (seen once in the simulator as an 8.97 mm report step)."""
+    arm = FakeArm(errors={3: (1, 31)})
+    link, clock = make_link(monkeypatch, arm)
+    link.set_goal([400.0, 0.0, 200.0])
+    original = link.recover
+
+    def slow_recover():
+        clock.now += 0.25  # ~7 periods spent talking to the controller
+        return original()
+
+    link.recover = slow_recover
+    run_ticks(link, clock, 60, {10: link.request_reenable})
+    resumed = clock.sleeps[12:]
+    assert min(resumed) >= link.period * 0.99, f"burst after re-enable: sleeps {resumed[:8]}"
+
+
 def test_reenable_happens_in_the_servo_thread(monkeypatch):
     arm = FakeArm(errors={2: (1, 31)})
     link, clock = make_link(monkeypatch, arm)

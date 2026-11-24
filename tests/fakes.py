@@ -12,6 +12,7 @@ class SimClock:
     def __init__(self, start=1000.0):
         self.now = start
         self.ticks = 0
+        self.sleeps = []
         self.on_tick = None
 
     def perf_counter(self):
@@ -21,6 +22,7 @@ class SimClock:
         return self.now
 
     def sleep(self, seconds):
+        self.sleeps.append(max(0.0, seconds))
         self.now += max(0.0, seconds)
         tick = self.ticks
         self.ticks += 1

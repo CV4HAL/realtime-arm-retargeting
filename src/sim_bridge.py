@@ -221,6 +221,9 @@ class RobotLink:
                 if self.halted and self.recover():
                     self.halted = False
                     self.status = "SERVO"
+                    # Restart the schedule: re-enabling took time, and catching up would send
+                    # several commands back-to-back, faster than one step per period.
+                    next_tick = time.perf_counter()
             if self.halted:
                 # SAFETY: while halted nothing is sent and the command does not drift towards the
                 # operator's goal, so re-enabling cannot start with a jump (Bug 2b).
