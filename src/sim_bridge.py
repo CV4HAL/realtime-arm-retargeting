@@ -27,6 +27,8 @@ MAX_STEP_MM = 8.0
 MAX_ANGLE_STEP_DEG = 2.0
 SERVO_RATE_HZ = 30
 MIN_VISIBILITY = 0.5
+REENABLE_MIN_HALT_S = 0.5     # a re-enable press must come at least this long after the halt
+REENABLE_FRESH_PRESS_S = 0.3  # E repeats while held; only a press after this pause counts
 
 HAND_ANGLE_RANGE_DEG = np.array([60.0, 45.0, 60.0])
 ORIENTATION_RANGE_DEG = np.array([30.0, 30.0, 45.0])
@@ -149,7 +151,10 @@ class RobotLink:
         self.thread = None
         # SAFETY: after any error the link is HALTED until the operator presses the re-enable key.
         self.halted = False
+        self.halted_at = 0.0
         self.reenable_event = threading.Event()
+        self.reenable_requested_at = 0.0
+        self.last_reenable_key_at = -1e9
 
     def connect(self):
         from xarm.wrapper import XArmAPI
@@ -218,12 +223,17 @@ class RobotLink:
             # Re-enabling runs here, in the servo thread, so the arm is never driven from two threads.
             if self.reenable_event.is_set():
                 self.reenable_event.clear()
-                if self.halted and self.recover():
+                # Only a key press made after this halt was on screen counts: a press from before
+                # the fault, or a key held down, must not re-enable after a new fault (Bug 2).
+                if (self.halted and self.reenable_requested_at >= self.halted_at + REENABLE_MIN_HALT_S
+                        and self.recover()):
                     self.halted = False
                     self.status = "SERVO"
                     # Restart the schedule: re-enabling took time, and catching up would send
-                    # several commands back-to-back, faster than one step per period.
+                    # several commands back-to-back, faster than one step per period. Go back to
+                    # the top so a shutdown that started meanwhile is seen before any command.
                     next_tick = time.perf_counter()
+                    continue
             if self.halted:
                 # SAFETY: while halted nothing is sent and the command does not drift towards the
                 # operator's goal, so re-enabling cannot start with a jump (Bug 2b).
@@ -243,6 +253,8 @@ class RobotLink:
             if code != 0 or self.arm.error_code != 0:
                 # SAFETY: no automatic recovery. Stay halted until the operator presses E.
                 self.halted = True
+                self.halted_at = time.perf_counter()
+                self.reenable_event.clear()
                 self.status = f"HALTED {code}/{self.arm.error_code} - press E to re-enable"
                 print(f"[safety] {self.status}", flush=True)
             else:
@@ -251,9 +263,18 @@ class RobotLink:
             time.sleep(max(0.0, next_tick - time.perf_counter()))
 
     def request_reenable(self):
-        """Called from the vision thread when the operator presses E. Only sets a flag: the servo
-        thread does the actual re-enable on its next tick."""
-        self.reenable_event.set()
+        """Called from the vision thread when the operator presses E. Never touches the arm: it
+        only records a request that the servo thread handles on its next tick.
+
+        A key held down repeats every frame; only a fresh press (no E in the previous
+        REENABLE_FRESH_PRESS_S) counts, so holding E cannot re-enable after each new fault.
+        """
+        now = time.perf_counter()
+        fresh = now - self.last_reenable_key_at > REENABLE_FRESH_PRESS_S
+        self.last_reenable_key_at = now
+        if fresh:
+            self.reenable_requested_at = now
+            self.reenable_event.set()
 
     def recover(self):
         """Manual re-enable, run by the servo thread after the operator pressed E.
@@ -266,10 +287,14 @@ class RobotLink:
         codes = [self.arm.clean_error(), self.arm.clean_warn(),
                  self.arm.motion_enable(enable=True), self.arm.set_mode(1), self.arm.set_state(0)]
         code, pose = self.arm.get_position()
-        if any(c != 0 for c in codes) or code != 0 or pose is None or len(pose) < 6:
-            self.status = (f"HALTED re-enable failed {codes}/{code}/{self.arm.error_code}"
-                           " - press E to retry")
-            print(f"[safety] {self.status}", flush=True)
+        # The SDK maps some failures of motion_enable/set_mode/set_state to 0, so success is judged
+        # by the arm's state too: no error left and not stopped. Code 2 (a warning) is not fatal.
+        state = getattr(self.arm, "state", 0)
+        ok = (all(c in (0, 2) for c in codes) and code == 0 and pose is not None and len(pose) >= 6
+              and self.arm.error_code == 0 and state not in (4, 5))
+        if not ok:
+            self.status = f"HALTED re-enable failed ({self.arm.error_code}) - press E"
+            print(f"[safety] {self.status} codes={codes} position={code} state={state}", flush=True)
             return False
         self.command = np.asarray(pose[:3], dtype=float)
         self.orientation_command = wrap_angle(np.asarray(pose[3:6], dtype=float)
@@ -277,33 +302,65 @@ class RobotLink:
         print(f"[safety] re-enabled at {np.round(self.command, 1).tolist()} mm", flush=True)
         return True
 
+    def _tool_off(self, when):
+        """Turn the gripper/suction outputs off. Logs and returns any exception, never raises."""
+        try:
+            tool_code = self.arm.stop_lite6_gripper(sync=False)
+            if tool_code != 0:
+                print(f"[safety] stop_lite6_gripper ({when}) returned {tool_code}", flush=True)
+            return None
+        except BaseException as exc:  # includes Ctrl+C: the stop sequence must still run
+            print(f"[safety] stop_lite6_gripper ({when}) failed: {exc!r}", flush=True)
+            return exc
+
     def shutdown(self):
         self.stop_event.set()
         if self.thread is not None:
             self.thread.join(timeout=2.0)
+            if self.thread.is_alive():
+                print("[safety] WARNING: servo thread still running during shutdown", flush=True)
         if self.arm is None:
             return
+        interrupted = None
         try:
-            if self.arm.state == 3:
-                # The SDK makes tool IO wait while the arm is paused (wait_until_not_pause), which
-                # would hang here with the suction on. Stop first so the tool-off cannot block.
-                self.arm.set_state(4)
             # SAFETY: turn the gripper/suction off on every exit, before stopping. sync=False runs
             # it immediately, outside the motion queue that set_state(4) clears.
+            skip_tool = False
             try:
-                tool_code = self.arm.stop_lite6_gripper(sync=False)
-                if tool_code != 0:
-                    print(f"[safety] stop_lite6_gripper returned {tool_code}", flush=True)
+                if self.arm.state == 3:
+                    # The SDK makes tool IO wait, with no timeout, while the arm is paused. Stop
+                    # first; if it is still paused, skip rather than hang with the suction on.
+                    self.arm.set_state(4)
+                    skip_tool = self.arm.state == 3
             except Exception as exc:
-                print(f"[safety] stop_lite6_gripper failed: {exc!r}", flush=True)
+                print(f"[safety] could not stop the paused arm: {exc!r}", flush=True)
+                skip_tool = True
+            if skip_tool:
+                print("[safety] WARNING: arm still paused, tool NOT turned off. Turn it off in "
+                      "UFACTORY Studio or press reset.", flush=True)
+            else:
+                interrupted = self._tool_off("before stop")
             # SIM-TO-REAL: set_state(4) is the SDK stop state. It is not a replacement for the
             # physical e-stop button, which must stay within reach.
             self.arm.set_state(4)
             self.arm.set_mode(0)
             self.arm.set_state(0)
+            if not skip_tool:
+                # Again once stopped: on firmware older than 2.4.101 sync=False is ignored and the
+                # first call may have been queued and then cleared by set_state(4).
+                interrupted = self._tool_off("after stop") or interrupted
+                try:
+                    code, outputs = self.arm.get_tgpio_output_digital()
+                    if code == 0 and any(outputs[:2]):
+                        print(f"[safety] WARNING: tool outputs still on after shutdown: {outputs[:2]}",
+                              flush=True)
+                except Exception as exc:
+                    print(f"[safety] could not read the tool outputs back: {exc!r}", flush=True)
         finally:
             self.arm.disconnect()
             self.status = "DISCONNECTED"
+        if interrupted is not None and not isinstance(interrupted, Exception):
+            raise interrupted
 
 
 def operator_hands(results, swap):

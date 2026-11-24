@@ -109,5 +109,9 @@ def test_shutdown_stops_the_arm_and_disconnects(monkeypatch):
     arm = FakeArm()
     link, _ = make_link(monkeypatch, arm)
     link.shutdown()
-    assert arm.names()[-4:] == ["set_state", "set_mode", "set_state", "disconnect"]
+    # CV4HAL-00 changed this sequence on purpose (Bug 1): the tool is now turned off around the
+    # stop. What must not change: the arm is stopped (4), put in position mode and disconnected.
+    names = [n for n in arm.names() if n not in ("stop_lite6_gripper", "get_tgpio_output_digital")]
+    assert names == ["set_state", "set_mode", "set_state", "disconnect"]
+    assert [c[1] for c in arm.calls if c[0] in ("set_state", "set_mode")] == [(4,), (0,), (0,)]
     assert link.status == "DISCONNECTED"

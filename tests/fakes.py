@@ -36,9 +36,14 @@ class FakeArm:
     `errors` maps a servo-command index to (return code, error_code) for that command.
     `pose` is what get_position() returns; `fail` maps a method name to a return code or an
     exception to raise from it.
+    `sticky_error`: clean_error() returns 0 but the error stays (the fault is still there).
+    `estop_latched`: set_state(0) leaves the arm stopped (state 4), like a pressed e-stop.
+    `stuck_paused`: set_state(4) does not take the arm out of pause (state 3).
+    Like the SDK, tool IO blocks while the arm is paused; here it raises instead of hanging.
     """
 
-    def __init__(self, pose=(250.0, 0.0, 200.0, 180.0, 0.0, 0.0), errors=None, fail=None):
+    def __init__(self, pose=(250.0, 0.0, 200.0, 180.0, 0.0, 0.0), errors=None, fail=None,
+                 sticky_error=False, estop_latched=False, stuck_paused=False):
         self.calls = []
         self.pose = list(pose)
         self.errors = dict(errors or {})
@@ -49,9 +54,16 @@ class FakeArm:
         self.state = 0
         self.mode = 1
         self.servo_count = 0
+        self.outputs = [0, 0]
+        self.sticky_error = sticky_error
+        self.estop_latched = estop_latched
+        self.stuck_paused = stuck_paused
+        self.on_call = None
 
     def _call(self, name, *args, **kwargs):
         self.calls.append((name, args, kwargs))
+        if self.on_call is not None:
+            self.on_call(name)
         outcome = self.fail.get(name)
         if isinstance(outcome, BaseException) or (isinstance(outcome, type) and issubclass(outcome, BaseException)):
             raise outcome
@@ -71,7 +83,7 @@ class FakeArm:
 
     def clean_error(self):
         code = self._call("clean_error")
-        if code == 0:
+        if code in (0, 2) and not self.sticky_error:  # 2 = a warning is present; the error clears
             self.error_code = 0
         return code
 
@@ -86,8 +98,14 @@ class FakeArm:
         return self._call("set_mode", mode)
 
     def set_state(self, state):
-        self.state = state
-        return self._call("set_state", state)
+        code = self._call("set_state", state)
+        if self.state == 3 and self.stuck_paused:
+            return code
+        if state == 0 and self.estop_latched:
+            self.state = 4
+        else:
+            self.state = state
+        return code
 
     def get_position(self, is_radian=None):
         outcome = self.fail.get("get_position")
@@ -99,14 +117,26 @@ class FakeArm:
         return 0, list(self.pose)
 
     # tool
+    def _tool(self, name, outputs, sync):
+        if self.state == 3:
+            raise AssertionError(f"{name} while paused: the real SDK would block forever here")
+        code = self._call(name, sync=sync)
+        if code == 0:
+            self.outputs = list(outputs)
+        return code
+
     def open_lite6_gripper(self, sync=True):
-        return self._call("open_lite6_gripper", sync=sync)
+        return self._tool("open_lite6_gripper", [1, 0], sync)
 
     def close_lite6_gripper(self, sync=True):
-        return self._call("close_lite6_gripper", sync=sync)
+        return self._tool("close_lite6_gripper", [0, 1], sync)
 
     def stop_lite6_gripper(self, sync=True):
-        return self._call("stop_lite6_gripper", sync=sync)
+        return self._tool("stop_lite6_gripper", [0, 0], sync)
+
+    def get_tgpio_output_digital(self, ionum=None):
+        self.calls.append(("get_tgpio_output_digital", (), {}))
+        return 0, list(self.outputs)
 
     def disconnect(self):
         self.connected = False
