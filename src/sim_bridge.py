@@ -27,7 +27,6 @@ MAX_STEP_MM = 8.0
 MAX_ANGLE_STEP_DEG = 2.0
 SERVO_RATE_HZ = 30
 MIN_VISIBILITY = 0.5
-RECOVERY_COOLDOWN_S = 2.0
 
 HAND_ANGLE_RANGE_DEG = np.array([60.0, 45.0, 60.0])
 ORIENTATION_RANGE_DEG = np.array([30.0, 30.0, 45.0])
@@ -148,6 +147,9 @@ class RobotLink:
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.thread = None
+        # SAFETY: after any error the link is HALTED until the operator presses the re-enable key.
+        self.halted = False
+        self.reenable_event = threading.Event()
 
     def connect(self):
         from xarm.wrapper import XArmAPI
@@ -212,8 +214,19 @@ class RobotLink:
 
     def servo_loop(self):
         next_tick = time.perf_counter()
-        last_recovery = 0.0
         while not self.stop_event.is_set():
+            # Re-enabling runs here, in the servo thread, so the arm is never driven from two threads.
+            if self.reenable_event.is_set():
+                self.reenable_event.clear()
+                if self.halted and self.recover():
+                    self.halted = False
+                    self.status = "SERVO"
+            if self.halted:
+                # SAFETY: while halted nothing is sent and the command does not drift towards the
+                # operator's goal, so re-enabling cannot start with a jump (Bug 2b).
+                next_tick += self.period
+                time.sleep(max(0.0, next_tick - time.perf_counter()))
+                continue
             with self.lock:
                 goal = self.goal.copy()
                 orientation_goal = self.orientation_goal.copy()
@@ -225,24 +238,41 @@ class RobotLink:
             # limit is only the software box (BOX_CENTER_MM +/- BOX_HALF_SIZE_MM); there is no controller-side limit yet.
             code = self.arm.set_servo_cartesian([*self.command, *angles], is_radian=False)
             if code != 0 or self.arm.error_code != 0:
-                self.status = f"ERROR {code}/{self.arm.error_code}"
-                now = time.perf_counter()
-                if now - last_recovery > RECOVERY_COOLDOWN_S:
-                    last_recovery = now
-                    self.recover()
+                # SAFETY: no automatic recovery. Stay halted until the operator presses E.
+                self.halted = True
+                self.status = f"HALTED {code}/{self.arm.error_code} - press E to re-enable"
+                print(f"[safety] {self.status}", flush=True)
             else:
                 self.status = "SERVO"
             next_tick += self.period
             time.sleep(max(0.0, next_tick - time.perf_counter()))
 
+    def request_reenable(self):
+        """Called from the vision thread when the operator presses E. Only sets a flag: the servo
+        thread does the actual re-enable on its next tick."""
+        self.reenable_event.set()
+
     def recover(self):
-        # SIM-TO-REAL: this clears errors and re-enables motion automatically. On the real arm that can
-        # resume motion after a collision or e-stop. Consider requiring a manual confirmation instead.
-        self.arm.clean_error()
-        self.arm.clean_warn()
-        self.arm.motion_enable(enable=True)
-        self.arm.set_mode(1)
-        self.arm.set_state(0)
+        """Manual re-enable, run by the servo thread after the operator pressed E.
+
+        Clears the error, re-enables motion and resynchronises the command with the pose the
+        controller reports, so limit_step moves the arm from where it really is. Returns True on
+        success; on any failure the link stays halted and waits for another key press.
+        """
+        print("[safety] re-enable requested", flush=True)
+        codes = [self.arm.clean_error(), self.arm.clean_warn(),
+                 self.arm.motion_enable(enable=True), self.arm.set_mode(1), self.arm.set_state(0)]
+        code, pose = self.arm.get_position()
+        if any(c != 0 for c in codes) or code != 0 or pose is None or len(pose) < 6:
+            self.status = (f"HALTED re-enable failed {codes}/{code}/{self.arm.error_code}"
+                           " - press E to retry")
+            print(f"[safety] {self.status}", flush=True)
+            return False
+        self.command = np.asarray(pose[:3], dtype=float)
+        self.orientation_command = wrap_angle(np.asarray(pose[3:6], dtype=float)
+                                              - np.asarray(self.orientation, dtype=float))
+        print(f"[safety] re-enabled at {np.round(self.command, 1).tolist()} mm", flush=True)
+        return True
 
     def shutdown(self):
         self.stop_event.set()
@@ -251,6 +281,18 @@ class RobotLink:
         if self.arm is None:
             return
         try:
+            if self.arm.state == 3:
+                # The SDK makes tool IO wait while the arm is paused (wait_until_not_pause), which
+                # would hang here with the suction on. Stop first so the tool-off cannot block.
+                self.arm.set_state(4)
+            # SAFETY: turn the gripper/suction off on every exit, before stopping. sync=False runs
+            # it immediately, outside the motion queue that set_state(4) clears.
+            try:
+                tool_code = self.arm.stop_lite6_gripper(sync=False)
+                if tool_code != 0:
+                    print(f"[safety] stop_lite6_gripper returned {tool_code}", flush=True)
+            except Exception as exc:
+                print(f"[safety] stop_lite6_gripper failed: {exc!r}", flush=True)
             # SIM-TO-REAL: set_state(4) is the SDK stop state. It is not a replacement for the
             # physical e-stop button, which must stay within reach.
             self.arm.set_state(4)
@@ -439,8 +481,12 @@ def run(args):
                 draw_gesture_status(image, gripper_closed, lock_axis)
                 cv2.imshow(WINDOW_NAME, image)
 
-                if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), 27):
                     break
+                if key in (ord("e"), ord("E")) and robot is not None:
+                    # SAFETY: the only way out of HALTED after an error.
+                    robot.request_reenable()
     finally:
         cap.release()
         cv2.destroyAllWindows()
@@ -449,7 +495,11 @@ def run(args):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="CV4HAL MediaPipe to UFACTORY Lite 6 bridge")
+    parser = argparse.ArgumentParser(
+        description="CV4HAL MediaPipe to UFACTORY Lite 6 bridge",
+        epilog="Keys in the video window: q or Esc quits (the gripper/suction is turned off on "
+               "exit); e re-enables the arm after an error. After any robot error the bridge "
+               "stops sending commands and shows HALTED until e is pressed.")
     # SIM-TO-REAL: Simulator (default). Comment this line out to use the real Lite 6.
     parser.add_argument("--ip", default="127.0.0.1", help="robot or simulator IP")
     # SIM-TO-REAL: Real Lite 6. Uncomment this line (and comment the one above) to connect to the real arm.

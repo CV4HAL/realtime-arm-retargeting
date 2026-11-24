@@ -1,5 +1,6 @@
 """RobotLink behaviour, driven against FakeArm with a simulated clock (no robot, no threads)."""
 import numpy as np
+import pytest
 
 import sim_bridge
 from fakes import FakeArm, SimClock
@@ -83,6 +84,8 @@ def test_without_arm_set_gripper_only_tracks_state(monkeypatch):
     assert link.gripper_closed is True
 
 
+@pytest.mark.xfail(strict=True, reason="Bug 2 (docs/SIM_TO_REAL.md): fixed by CV4HAL-00, "
+                   "an error now leaves the link HALTED until the operator presses E")
 def test_bug2_error_triggers_automatic_reenable_within_2_1_s(monkeypatch):
     """Documents Bug 2 on main: after an error the loop re-enables motion by itself."""
     arm = FakeArm(errors={5: (1, 31)})
