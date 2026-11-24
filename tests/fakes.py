@@ -39,7 +39,9 @@ class FakeArm:
     `sticky_error`: clean_error() returns 0 but the error stays (the fault is still there).
     `estop_latched`: set_state(0) leaves the arm stopped (state 4), like a pressed e-stop.
     `stuck_paused`: set_state(4) does not take the arm out of pause (state 3).
-    Like the SDK, tool IO blocks while the arm is paused; here it raises instead of hanging.
+    Like the SDK, tool IO blocks while the arm is paused; here it raises instead of hanging. And
+    like the controller, tool IO and the output read-back answer 1 while an error is uncleared
+    (the command is still executed).
     """
 
     def __init__(self, pose=(250.0, 0.0, 200.0, 180.0, 0.0, 0.0), errors=None, fail=None,
@@ -123,6 +125,7 @@ class FakeArm:
         code = self._call(name, sync=sync)
         if code == 0:
             self.outputs = list(outputs)
+            return 1 if self.error_code else 0
         return code
 
     def open_lite6_gripper(self, sync=True):
@@ -136,7 +139,11 @@ class FakeArm:
 
     def get_tgpio_output_digital(self, ionum=None):
         self.calls.append(("get_tgpio_output_digital", (), {}))
-        return 0, list(self.outputs)
+        return (1 if self.error_code else 0), list(self.outputs)
+
+    def get_err_warn_code(self, show=False):
+        self.calls.append(("get_err_warn_code", (), {}))
+        return 0, [self.error_code, self.warn_code]
 
     def disconnect(self):
         self.connected = False
