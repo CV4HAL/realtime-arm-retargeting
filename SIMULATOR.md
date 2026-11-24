@@ -136,7 +136,7 @@ labels are reversed, add `--swap-hands`.
 
 Press `q` or `Esc` in the video window to turn the gripper/suction off, stop the arm, return
 to position mode and disconnect. If the robot reports an error, the bridge stops sending
-motion commands and shows `HALTED ... press E to re-enable`; press `e` (a fresh press, at
-least half a second after the halt) to re-enable. It never re-enables by itself. The workspace box and smoothing limits are constants at
+motion commands and shows `HALTED ... press E to re-enable`; wait 1.5 s, then press `e` once
+to re-enable. It never re-enables by itself. The workspace box and smoothing limits are constants at
 the top of `src/sim_bridge.py`. Watch the arm in UFACTORY Studio at
 `http://127.0.0.1:18333`.

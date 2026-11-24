@@ -51,7 +51,7 @@ Usage: ./run.sh sim [flags]
 
 Keys in the video window:
   q / Esc        quit (the gripper/suction is turned off on exit)
-  e              re-enable the arm after an error (the bridge shows HALTED until then)
+  e              re-enable the arm after an error: wait 1.5 s after HALTED, press once
 EOF
 }
 

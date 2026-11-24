@@ -11,10 +11,14 @@ for both **Linux/macOS** (bash) and **Windows** (PowerShell).
 
 > **Safety fixes (CV4HAL-00, Nov 2026):** (1) `shutdown()` now turns the gripper/suction
 > off on every exit; (2) after any robot error the bridge stops sending motion commands and
-> shows `HALTED <code>/<error> - press E to re-enable`: it never re-enables by itself. A fresh
-> press of E, at least half a second after the halt, re-enables and resynchronises with the
-> arm's real pose, so it moves on smoothly, without a jump. Holding E down does not count as
-> pressing it again. The gripper/suction still follows the index pinch while halted. **Still open:** no controller-side speed or workspace limits. Only run with someone
+> shows `HALTED <code>/<error> - press E to re-enable`: it never re-enables by itself. Wait at
+> least 1.5 s, then press E once (release it first if it was held): that re-enables and
+> resynchronises with the arm's real pose, so it moves on smoothly, without a jump. Holding E
+> down counts as one press, never as several. The gripper/suction still follows the index pinch
+> while halted.
+> **Known issue:** if the arm is *paused* (state 3, e.g. from Studio), a pinch change makes the
+> SDK wait until the pause ends, which freezes the video window. Do not pause the arm from Studio
+> while the bridge runs; use the e-stop. **Still open:** no controller-side speed or workspace limits. Only run with someone
 > at the e-stop and section 3 fully ticked.
 
 ## Command reference
@@ -184,7 +188,8 @@ the gripper. Watch the overlay status; anything other than
 | Overlay shows `HALTED <code>/<code> - press E to re-enable` | The arm reported an error and the bridge stopped sending commands. Read the code in UFACTORY Studio or with `arm.get_err_warn_code(show=True)` and consult the UFACTORY manual. Fix the cause, then press E. Nothing retries automatically. |
 | Overlay shows `HALTED re-enable failed (<error>) - press E` | Re-enabling did not leave the arm ready: the error is still there, or the arm is still stopped (e-stop pressed). The console shows the codes. Fix it in Studio and press E again, or quit and restart. |
 | Arm does not move but no error | Motion not enabled, wrong mode/state, or the e-stop is engaged. Check Studio, then `prepare()` / `start_servo()` order. |
-| Arm stops after a collision or e-stop | Expected: the bridge is HALTED. Release the e-stop, check the cell, put the operator in a neutral posture and press E. |
+| Arm stops after a collision or e-stop | Expected: the bridge is HALTED. Release the e-stop, check the cell, put the operator in a neutral posture, wait 1.5 s and press E once. |
+| Console says `E ignored: wait until the arm has been HALTED for 1.5 s` | E came too soon after the halt (or while held). Release it and press it again. |
 | Jittery or too-fast motion | Lower `MAX_STEP_MM`, `MAX_ANGLE_STEP_DEG` and `EMA_ALPHA`/rate; improve lighting for tracking. |
 | Works in the simulator, differs on the arm | The simulator does not model collisions, payload or controller limits; add the differences you find during the first tests to this table. |
 | `./run.sh` fails on Windows | `run.sh` is bash only. Use the PowerShell commands in the command reference. |
