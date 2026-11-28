@@ -72,6 +72,9 @@ python3.11 -m venv .venv
 ./run.sh test                           # pytest + ruff
 ./run.sh sim-down                       # stop the simulator
 
+# Operator shell: views for telemetry, analytics, log and connections (docs/OPERATOR_UI.md)
+./run.sh sim --ui v2
+
 # Recording (optional, observe-only; nothing is written without --record)
 ./run.sh sim --record --tag run3 --operator op-02
 ./run.sh analyze sessions/<id>          # vision-loop rate of a session

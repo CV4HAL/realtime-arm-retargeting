@@ -1,4 +1,5 @@
 import argparse
+import sys
 import threading
 import time
 from pathlib import Path
@@ -621,6 +622,43 @@ def _landmark_xyz(lm):
     return [float(lm.x), float(lm.y), float(lm.z)]
 
 
+def make_shell(args, source, robot, tel):
+    """The v2 operator shell: a resizable window, mouse clicks, and the console kept for its log."""
+    from ui.console import ConsoleTee
+    from ui.shell import H, W, OperatorShell
+
+    console = ConsoleTee(sys.stdout)
+    sys.stdout = console
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+    try:
+        cv2.resizeWindow(WINDOW_NAME, W, H)
+    except cv2.error:
+        pass
+    shell = OperatorShell(tel.bus, robot=robot, telemetry=tel, source_info=source.describe(),
+                          ip=args.ip, dry_run=args.dry_run, dual_hand=args.dual_hand,
+                          console=console, box_center=BOX_CENTER_MM, box_half=BOX_HALF_SIZE_MM,
+                          window_name=WINDOW_NAME)
+    try:
+        cv2.setMouseCallback(WINDOW_NAME, shell.on_mouse)
+    except cv2.error:
+        pass
+    return shell, console
+
+
+def shell_live_values(results, fps, tracking, commanded, target, grip, gesture, lock_axis,
+                      gripper_closed, orientation, clutch):
+    from ui.shell import live_values
+
+    vis = (None, None, None)
+    if results.pose_landmarks is not None:
+        lm = results.pose_landmarks.landmark
+        vis = tuple(float(lm[j.value].visibility) for j in (
+            PoseLandmark.RIGHT_SHOULDER, PoseLandmark.RIGHT_ELBOW, PoseLandmark.RIGHT_WRIST))
+    return live_values(fps, tracking, vis, commanded, target, grip, gesture,
+                       AXIS_NAMES[lock_axis] if lock_axis is not None else None, gripper_closed,
+                       orientation, clutch)
+
+
 def make_telemetry(args, source):
     """Build the Telemetry facade only when recording; otherwise return None (hooks are skipped)."""
     if not args.record:
@@ -644,12 +682,19 @@ def run(args):
     cap = FrameSource(source_spec, realtime=args.realtime, loop=args.loop)
     tel = None
     robot = None
+    shell = console = None
     try:
         if not cap.isOpened():
             raise RuntimeError(f"Could not open camera {source_spec}")
         tel = make_telemetry(args, cap)  # after the source opened: no empty session folder
+        if tel is None and args.ui == "v2":
+            from telemetry.session import Telemetry
+
+            tel = Telemetry(record=False)  # the shell reads the live bus; nothing is written
         robot = None if args.dry_run else RobotLink(args.ip, args.rate, telemetry=tel,
                                                     observer_backend=args.observer)
+        if args.ui == "v2":
+            shell, console = make_shell(args, cap, robot, tel)
         if robot is not None:
             robot.connect()
 
@@ -737,17 +782,18 @@ def run(args):
                 if rec is not None:
                     rec.t_goal_set_ns = now_ns()
 
-                if results.pose_landmarks:
+                overlay = shell is None or shell.overlay
+                if overlay and results.pose_landmarks:
                     draw_arm(image, results.pose_landmarks, tracking)
 
                 for hand in (results.left_hand_landmarks, results.right_hand_landmarks):
-                    if hand:
+                    if overlay and hand:
                         mp_drawing.draw_landmarks(
                             image, hand, mp_holistic.HAND_CONNECTIONS,
                             mp_styles.get_default_hand_landmarks_style(),
                             mp_styles.get_default_hand_connections_style())
 
-                if right_hand:
+                if overlay and right_hand:
                     draw_pinch(image, right_hand, gesture)
 
                 now = time.perf_counter()
@@ -758,16 +804,23 @@ def run(args):
 
                 image = cv2.flip(image, 1)
                 for hand, text in ((left_hand, "L"), (right_hand, "R")):
-                    if hand:
+                    if overlay and hand:
                         draw_hand_label(image, hand, text)
-                status = "DRY RUN" if robot is None else robot.status
-                if args.dual_hand:
-                    draw_overlay(image, fps, commanded, grip, tracking, status,
-                                 orientation, clutch.engaged)
+                if shell is not None:
+                    # v2: the data lives in the shell's panels, not on the video
+                    cv2.imshow(WINDOW_NAME, shell.render(image, shell_live_values(
+                        results, fps, tracking, commanded, target, grip, gesture, lock_axis,
+                        gripper_closed, orientation if args.dual_hand else None,
+                        clutch.engaged if args.dual_hand else None)))
                 else:
-                    draw_overlay(image, fps, commanded, grip, tracking, status)
-                draw_gesture_status(image, gripper_closed, lock_axis)
-                cv2.imshow(WINDOW_NAME, image)
+                    status = "DRY RUN" if robot is None else robot.status
+                    if args.dual_hand:
+                        draw_overlay(image, fps, commanded, grip, tracking, status,
+                                     orientation, clutch.engaged)
+                    else:
+                        draw_overlay(image, fps, commanded, grip, tracking, status)
+                    draw_gesture_status(image, gripper_closed, lock_axis)
+                    cv2.imshow(WINDOW_NAME, image)
 
                 if rec is not None:
                     rec.t_render_end_ns = now_ns()
@@ -780,13 +833,19 @@ def run(args):
                     tel.bus.put(rec)
                 frame_idx += 1
 
-                key = cv2.waitKey(1) & 0xFF
+                if shell is not None and hasattr(cv2, "pollKey"):
+                    # v2: pollKey does not sleep. waitKey(1) costs ~15 ms on Windows (timer tick).
+                    key = cv2.pollKey() & 0xFF
+                else:
+                    key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), 27):
                     break
+                # v2 view keys (1-5, Tab, S, W, H, F); the shell never takes E, Y, Q or Esc
+                used = shell is not None and shell.handle_key(key)
                 if robot is not None:
                     # SAFETY: E then Y is the only way out of HALTED. Every rendered frame is
                     # reported, so the link knows HALTED was actually on screen before E counts.
-                    robot.request_reenable(key)
+                    robot.request_reenable(None if used else key)
     finally:
         # SAFETY: shut the robot down (tool off, stop) first, so a slow or failing camera release
         # cannot keep it from running. Telemetry is closed last, whatever else failed.
@@ -805,6 +864,8 @@ def run(args):
                         print(f"session saved: {tel.session.path}")
                 except Exception as exc:  # telemetry must not turn a clean exit into a crash
                     print(f"[telemetry] close failed: {exc!r}", flush=True)
+            if console is not None:
+                sys.stdout = console.stream
 
 
 def _fill_frame_record(rec, results, tracking, target, commanded, gesture, lock_axis,
@@ -867,6 +928,9 @@ def parse_args(argv=None):
     rec.add_argument("--operator", default=None, help="pseudonymous operator id (no real names)")
     rec.add_argument("--sessions-dir", default=str(SESSIONS_DIR),
                      help="where session folders go (default: sessions/ in the repository)")
+    parser.add_argument("--ui", choices=("v1", "v2"), default="v1",
+                        help="v1: the Expo view (default). v2: the operator shell with views for "
+                             "telemetry, analytics, log and connections (docs/OPERATOR_UI.md)")
     rec.add_argument("--observer", choices=("raw_socket", "sdk_callback"), default="raw_socket",
                      help="how controller reports are read (docs/TELEMETRY.md)")
     return parser.parse_args(argv)

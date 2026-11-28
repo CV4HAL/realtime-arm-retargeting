@@ -28,6 +28,7 @@ Examples:
   ./run.sh sim --dry-run
   ./run.sh sim --dual-hand --swap-hands
   ./run.sh sim --record --tag run3 --operator op-02
+  ./run.sh sim --ui v2
   ./run.sh analyze sessions/20261128-153000Z_run3
   ./run.sh cv --camera 1
 EOF
@@ -61,6 +62,7 @@ Usage: ./run.sh sim [flags]
   --dual-hand    left hand sets the TCP orientation, closed fist freezes it
   --swap-hands   swap the left and right hand assignment
   --dry-run      track and compute targets without connecting to the robot
+  --ui v1|v2     v1: the Expo view (default). v2: the operator shell (docs/OPERATOR_UI.md)
 
 Input:
   --source N|FILE  camera index or video file (overrides --camera)
@@ -193,7 +195,7 @@ case "$CMD" in
     ;;
   sim)
     if wants_help "$@"; then usage_sim; exit 0; fi
-    check_flags "--ip --camera --rate --source --tag --operator --sessions-dir --observer" \
+    check_flags "--ip --camera --rate --source --tag --operator --sessions-dir --observer --ui" \
       "--dual-hand --swap-hands --dry-run --realtime --loop --record --consent" "$@"
     find_python
     exec "$PYTHON" "$ROOT/src/sim_bridge.py" "$@"

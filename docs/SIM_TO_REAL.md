@@ -40,6 +40,7 @@ Run all commands from the repository root.
 | Stop simulator | `./run.sh sim-down` | `docker stop uf_software` |
 | Record a session (simulator) | `./run.sh sim --record --tag run3 --operator op-02` | `.venv\Scripts\python src\sim_bridge.py --ip 127.0.0.1 --record --tag run3 --operator op-02` |
 | Replay a video, no robot | `./run.sh sim --dry-run --record --source clips/op.mp4 --realtime` | `.venv\Scripts\python src\sim_bridge.py --dry-run --record --source clips\op.mp4 --realtime` |
+| Operator shell (v2) | `./run.sh sim --ui v2` | `.venv\Scripts\python src\sim_bridge.py --ip 127.0.0.1 --ui v2` |
 | Vision-loop rate of a session | `./run.sh analyze sessions/<id>` | `.venv\Scripts\python src\analysis\report.py sessions\<id>` |
 
 Recording is optional and observe-only; see [`docs/TELEMETRY.md`](TELEMETRY.md). With `--record`
