@@ -1,0 +1,25 @@
+# CV4HAL-01 · progress ledger
+
+Resume from this file and `git log`, not from memory. One row per gate; evidence is a command, a
+number, or a file. `PENDIENTE-HUMANO` means the step needs something this run did not have (the
+physical Lite 6 or a real operator clip) and says exactly how to run it.
+
+Parameters: `CLIP_PATH` empty · `DASHBOARD=on` · `VIDEO=on` (Corte B) · `UI_DEFAULT=v1` ·
+`CORTE=A`.
+
+## Base
+
+CV4HAL-01 requires CV4HAL-00 merged in `main`. On 2026-11-28 CV4HAL-00 was not merged yet (its PR
+needs review), so this branch is built **on top of `fix/safety-shutdown-recovery`** and its draft
+PR is stacked on the CV4HAL-00 PR. When CV4HAL-00 merges, retarget the draft PR to `main`.
+
+The first build of this milestone (2026-11-23, on the old `main`, before the revised spec) is kept
+on branch `wip/telemetry-corte-b` / tag `cv4hal-01-precut`. It already contains Corte B work (the
+full analysis, the v2 operator view, the dashboard) and its review (`docs/dev/REVIEW.md` there);
+Corte B starts by porting those onto this branch.
+
+## Gates (Corte A)
+
+| Gate | Phase | Status | Tag | Evidence |
+|---|---|---|---|---|
+| G0 | Recon | PASS | `cv4hal-01-gate-0` | `docs/dev/RECON.md` answers (a)-(g) with file:line; byte layout; simulator zero-field table; backend = `raw_socket`. Characterization test committed first (`a73983a`) on the CV4HAL-00 base; red-check: `MAX_STEP_MM` 8 -> 8.5 fails the servo golden, 1 px text move fails the 3 window cases. |
