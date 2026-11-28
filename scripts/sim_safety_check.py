@@ -10,7 +10,7 @@ scripted, moving goal, the way run() drives it from the tracking.
 (ii)  a second XArmAPI connection calls emergency_stop()
 (iii) the link goes HALTED and, for 5 s, the reported pose moves at most 0.5 mm while the goal
       keeps moving (no automatic recovery, no drift)
-(iv)  request_reenable(): the link re-enables, the first command is within 8 mm of the real pose,
+(iv)  E then Y (as run() reports them, one key per rendered frame): the link re-enables, the first command is within 8 mm of the real pose,
       and over the first second no two consecutive reported poses (the controller's own 100 Hz
       report stream, port 30003) are more than 8 mm apart. The same figure is measured during
       normal servoing in (i) as a baseline.
@@ -97,6 +97,19 @@ def sample_poses(arm, seconds, hz=100):
     return out
 
 
+def press_e_then_y(link, fps=30):
+    """What run() does when the operator presses E then Y: one report per rendered frame."""
+    for _ in range(int(0.7 * fps)):  # HALTED on screen for 0.7 s before E
+        link.request_reenable(None)
+        time.sleep(1 / fps)
+    link.request_reenable(ord("e"))
+    for _ in range(5):
+        time.sleep(1 / fps)
+        link.request_reenable(None)
+    time.sleep(1 / fps)
+    link.request_reenable(ord("y"))
+
+
 def wait_for(predicate, timeout):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -159,7 +172,7 @@ def main():
         _, before = monitor.get_position()
         before = np.asarray(before[:3], dtype=float)
         t_req = time.perf_counter()
-        link.request_reenable()
+        press_e_then_y(link)
         reenabled = wait_for(lambda: not link.halted, 3.0)
         time.sleep(1.0)
         after = reports.between(t_req, time.perf_counter())

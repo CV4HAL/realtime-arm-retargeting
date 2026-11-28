@@ -27,13 +27,13 @@ MAX_STEP_MM = 8.0
 MAX_ANGLE_STEP_DEG = 2.0
 SERVO_RATE_HZ = 30
 MIN_VISIBILITY = 0.5
-# Re-enable key rules. A held key auto-repeats: first after an initial delay (up to ~1 s on common
-# OS settings), then every 33-400 ms. A press counts only if E was released for REENABLE_FRESH_GAP_S
-# over at least REENABLE_FRESH_FRAMES rendered frames (a stalled vision loop is not a release), and
-# only REENABLE_MIN_HALT_S after the halt, longer than any initial repeat delay.
-REENABLE_MIN_HALT_S = 1.5
-REENABLE_FRESH_GAP_S = 0.5
-REENABLE_FRESH_FRAMES = 3
+# Re-enabling after an error takes two different keys, E then Y within REENABLE_CONFIRM_S: one
+# key held down (auto-repeat) can never produce both. E only counts once this halt has been on
+# screen for REENABLE_SHOWN_S over more than REENABLE_SHOWN_FRAMES rendered frames, so a key
+# queued while the window was frozen, or pressed before the fault, does not count.
+REENABLE_CONFIRM_S = 3.0
+REENABLE_SHOWN_S = 0.5
+REENABLE_SHOWN_FRAMES = 3
 
 HAND_ANGLE_RANGE_DEG = np.array([60.0, 45.0, 60.0])
 ORIENTATION_RANGE_DEG = np.array([30.0, 30.0, 45.0])
@@ -154,13 +154,20 @@ class RobotLink:
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.thread = None
-        # SAFETY: after any error the link is HALTED until the operator presses the re-enable key.
+        # SAFETY: after any error the link is HALTED until the operator presses E then Y.
+        # The servo thread owns `halted`, `halt_id` and `status`; the vision thread only records
+        # what it saw (shown_*) and what was pressed (armed_*, reenable_*).
         self.halted = False
-        self.halted_at = 0.0
+        self.halt_id = 0
+        self.halt_reason = ""
+        self.halt_note = ""
         self.reenable_event = threading.Event()
-        self.reenable_requested_at = 0.0
-        self.reenable_released_since = -1e9
-        self.reenable_frames_released = REENABLE_FRESH_FRAMES
+        self.reenable_halt_id = -1
+        self.shown_halt_id = -1
+        self.shown_since = 0.0
+        self.shown_frames = 0
+        self.armed_halt_id = -1
+        self.armed_at = 0.0
 
     def connect(self):
         from xarm.wrapper import XArmAPI
@@ -224,20 +231,33 @@ class RobotLink:
             self.arm.open_lite6_gripper(sync=False)
 
     def servo_loop(self):
+        try:
+            self._servo_loop()
+        except Exception as exc:
+            # A crash here must not look like a healthy SERVO or a recoverable HALTED.
+            self.halted = True
+            self.status = "SERVO THREAD STOPPED - quit and restart"
+            print(f"[safety] servo thread stopped: {exc!r}", flush=True)
+            raise
+
+    def _halted_status(self):
+        if self.armed_halt_id == self.halt_id and time.perf_counter() - self.armed_at <= REENABLE_CONFIRM_S:
+            return f"HALTED {self.halt_reason} - press Y to confirm"
+        prefix = f"HALTED {self.halt_note}" if self.halt_note else f"HALTED {self.halt_reason}"
+        return f"{prefix} - press E then Y"
+
+    def _servo_loop(self):
         next_tick = time.perf_counter()
         while not self.stop_event.is_set():
             # Re-enabling runs here, in the servo thread, so the arm is never driven from two threads.
             if self.reenable_event.is_set():
                 self.reenable_event.clear()
-                # Only a key press made well after this halt counts: a press from before the fault,
-                # or a key held down, must not re-enable after a new fault (Bug 2).
-                early = self.reenable_requested_at < self.halted_at + REENABLE_MIN_HALT_S
-                if self.halted and early:
-                    print("[safety] E ignored: wait until the arm has been HALTED for "
-                          f"{REENABLE_MIN_HALT_S:.1f} s, then press it again", flush=True)
-                if (self.halted and not early and not self.stop_event.is_set()
-                        and self.recover()):
+                # Only a confirmation made for this very halt counts (Bug 2): a request left over
+                # from an earlier halt is ignored.
+                if (self.halted and self.reenable_halt_id == self.halt_id
+                        and not self.stop_event.is_set() and self.recover()):
                     self.halted = False
+                    self.halt_note = ""
                     self.status = "SERVO"
                     # Restart the schedule: re-enabling took time, and catching up would send
                     # several commands back-to-back, faster than one step per period. Go back to
@@ -247,6 +267,7 @@ class RobotLink:
             if self.halted:
                 # SAFETY: while halted nothing is sent and the command does not drift towards the
                 # operator's goal, so re-enabling cannot start with a jump (Bug 2b).
+                self.status = self._halted_status()
                 next_tick += self.period
                 time.sleep(max(0.0, next_tick - time.perf_counter()))
                 continue
@@ -257,52 +278,80 @@ class RobotLink:
             self.orientation_command = limit_step(self.orientation_command, orientation_goal,
                                                   MAX_ANGLE_STEP_DEG)
             angles = wrap_angle(np.asarray(self.orientation) + self.orientation_command)
+            if self.stop_event.is_set():
+                break  # shutdown started: never send after it
             # SIM-TO-REAL: this is the call that moves the real arm (30 Hz by default). The workspace
             # limit is only the software box (BOX_CENTER_MM +/- BOX_HALF_SIZE_MM); there is no controller-side limit yet.
             code = self.arm.set_servo_cartesian([*self.command, *angles], is_radian=False)
             if code != 0 or self.arm.error_code != 0:
-                # SAFETY: no automatic recovery. Stay halted until the operator presses E.
+                # SAFETY: no automatic recovery. Stay halted until the operator presses E then Y.
+                self.halt_id += 1
+                self.halt_reason = f"{code}/{self.arm.error_code}"
+                self.halt_note = ""
                 self.halted = True
-                self.halted_at = time.perf_counter()
                 self.reenable_event.clear()
-                self.status = f"HALTED {code}/{self.arm.error_code} - press E to re-enable"
+                self.status = self._halted_status()
                 print(f"[safety] {self.status}", flush=True)
             else:
                 self.status = "SERVO"
             next_tick += self.period
             time.sleep(max(0.0, next_tick - time.perf_counter()))
 
-    def request_reenable(self, pressed=True):
-        """Called from the vision thread on every frame: pressed=True when E was read this frame.
-        Never touches the arm: it only records a request that the servo thread handles.
+    def request_reenable(self, key=None):
+        """Called from the vision thread on every rendered frame with the key read on it (masked
+        waitKey code, or None/-1 for no key). Never touches the arm.
 
-        A press counts only if E was released for REENABLE_FRESH_GAP_S over at least
-        REENABLE_FRESH_FRAMES frames, so a key held down (auto-repeat) or a stalled vision loop
-        cannot produce a second request.
+        E arms a re-enable once the current halt has been on screen long enough; Y within
+        REENABLE_CONFIRM_S confirms it and records a request for the servo thread.
         """
         now = time.perf_counter()
-        if not pressed:
-            if self.reenable_frames_released == 0:
-                self.reenable_released_since = now
-            self.reenable_frames_released += 1
+        if not self.halted:
+            self.shown_halt_id = -1
+            self.armed_halt_id = -1
             return
-        fresh = (self.reenable_frames_released >= REENABLE_FRESH_FRAMES
-                 and now - self.reenable_released_since >= REENABLE_FRESH_GAP_S)
-        self.reenable_frames_released = 0
-        if fresh:
-            self.reenable_requested_at = now
-            self.reenable_event.set()
+        halt = self.halt_id
+        if self.shown_halt_id != halt:
+            # First frame drawn after this halt: start counting from here, forget older presses.
+            self.shown_halt_id = halt
+            self.shown_since = now
+            self.shown_frames = 0
+            self.armed_halt_id = -1
+        self.shown_frames += 1
+        shown = self.shown_frames > REENABLE_SHOWN_FRAMES and now - self.shown_since >= REENABLE_SHOWN_S
+        if key in (ord("e"), ord("E")):
+            if shown:
+                self.armed_halt_id = halt
+                self.armed_at = now
+            else:
+                print("[safety] E ignored: wait until HALTED has been on screen, then press E",
+                      flush=True)
+        elif key in (ord("y"), ord("Y")):
+            if self.armed_halt_id == halt and now - self.armed_at <= REENABLE_CONFIRM_S:
+                self.armed_halt_id = -1
+                self.reenable_halt_id = halt
+                self.reenable_event.set()
+            else:
+                print("[safety] Y ignored: press E first, then Y within "
+                      f"{REENABLE_CONFIRM_S:.0f} s", flush=True)
 
     def recover(self):
-        """Manual re-enable, run by the servo thread after the operator pressed E.
+        """Manual re-enable, run by the servo thread after the operator pressed E then Y.
 
         Clears the error, re-enables motion and resynchronises the command with the pose the
         controller reports, so limit_step moves the arm from where it really is. Returns True on
-        success; on any failure the link stays halted and waits for another key press.
+        success; on any failure the link stays halted and waits for another E then Y. Stops before
+        the next controller call if a shutdown has started.
         """
         print("[safety] re-enable requested", flush=True)
-        codes = [self.arm.clean_error(), self.arm.clean_warn(),
-                 self.arm.motion_enable(enable=True), self.arm.set_mode(1), self.arm.set_state(0)]
+        steps = (lambda: self.arm.clean_error(), lambda: self.arm.clean_warn(),
+                 lambda: self.arm.motion_enable(enable=True), lambda: self.arm.set_mode(1),
+                 lambda: self.arm.set_state(0))
+        codes = []
+        for step in steps:
+            if self.stop_event.is_set():
+                print("[safety] re-enable abandoned: shutting down", flush=True)
+                return False
+            codes.append(step())
         code, pose = self.arm.get_position()
         # The SDK maps some failures of motion_enable/set_mode/set_state to 0, so success is judged
         # by the arm's state too, read fresh: no error left, not stopped, not paused. Code 2 (a
@@ -312,7 +361,8 @@ class RobotLink:
         ok = (all(c in (0, 2) for c in codes) and code == 0 and pose is not None and len(pose) >= 6
               and self.arm.error_code == 0 and state not in (3, 4, 5))
         if not ok:
-            self.status = f"HALTED re-enable failed ({self.arm.error_code}) - press E"
+            self.halt_note = f"re-enable failed ({self.arm.error_code})"
+            self.status = self._halted_status()
             print(f"[safety] {self.status} codes={codes} position={code} state={state}", flush=True)
             return False
         self.command = np.asarray(pose[:3], dtype=float)
@@ -369,6 +419,13 @@ class RobotLink:
             self._attempt("set_state(4)", lambda: self.arm.set_state(4), errors)
             self._attempt("set_mode(0)", lambda: self.arm.set_mode(0), errors)
             self._attempt("set_state(0)", lambda: self.arm.set_state(0), errors)
+            if self.thread is not None and self.thread.is_alive():
+                # A re-enable may still have been talking to the controller: wait once more and
+                # repeat the stop so its set_mode(1)/set_state(0) cannot be the last word.
+                self._attempt("wait for servo thread", lambda: self.thread.join(timeout=2.0), errors)
+                self._attempt("set_state(4) again", lambda: self.arm.set_state(4), errors)
+                self._attempt("set_mode(0) again", lambda: self.arm.set_mode(0), errors)
+                self._attempt("set_state(0) again", lambda: self.arm.set_state(0), errors)
             if not skip_tool:
                 # Again once stopped: on firmware older than 2.4.101 sync=False is ignored and the
                 # first call may have been queued and then cleared by set_state(4).
@@ -565,15 +622,13 @@ def run(args):
                 draw_gesture_status(image, gripper_closed, lock_axis)
                 cv2.imshow(WINDOW_NAME, image)
 
-                raw_key = cv2.waitKey(1)
-                key = raw_key & 0xFF
+                key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), 27):
                     break
                 if robot is not None:
-                    # SAFETY: E is the only way out of HALTED. Every frame is reported (pressed or
-                    # not) so a held key or a stalled loop cannot count as a second press. The raw
-                    # code is compared so that other keys masked to 0x65/0x45 do not count.
-                    robot.request_reenable(raw_key in (ord("e"), ord("E")))
+                    # SAFETY: E then Y is the only way out of HALTED. Every rendered frame is
+                    # reported, so the link knows HALTED was actually on screen before E counts.
+                    robot.request_reenable(key)
     finally:
         # SAFETY: shut the robot down (tool off, stop) first, so a slow or failing camera release
         # cannot keep it from running.
@@ -589,8 +644,8 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description="CV4HAL MediaPipe to UFACTORY Lite 6 bridge",
         epilog="Keys in the video window: q or Esc quits (the gripper/suction is turned off on "
-               "exit); e re-enables the arm after an error. After any robot error the bridge "
-               "stops sending motion commands and shows HALTED; wait 1.5 s, then press e once.")
+               "exit). After any robot error the bridge stops sending motion commands and shows "
+               "HALTED; to re-enable the arm press e, then y within 3 s.")
     # SIM-TO-REAL: Simulator (default). Comment this line out to use the real Lite 6.
     parser.add_argument("--ip", default="127.0.0.1", help="robot or simulator IP")
     # SIM-TO-REAL: Real Lite 6. Uncomment this line (and comment the one above) to connect to the real arm.

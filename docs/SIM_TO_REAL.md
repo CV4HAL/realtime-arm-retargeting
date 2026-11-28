@@ -11,15 +11,20 @@ for both **Linux/macOS** (bash) and **Windows** (PowerShell).
 
 > **Safety fixes (CV4HAL-00, Nov 2026):** (1) `shutdown()` now turns the gripper/suction
 > off on every exit; (2) after any robot error the bridge stops sending motion commands and
-> shows `HALTED <code>/<error> - press E to re-enable`: it never re-enables by itself. Wait at
-> least 1.5 s, then press E once (release it first if it was held): that re-enables and
-> resynchronises with the arm's real pose, so it moves on smoothly, without a jump. Holding E
-> down counts as one press, never as several. The gripper/suction still follows the index pinch
-> while halted.
+> shows `HALTED <code>/<error> - press E then Y`: it never re-enables by itself. To re-enable,
+> press **E**, then **Y** within 3 s, in the video window (the overlay asks for Y after E). That
+> re-enables and resynchronises with the arm's real pose, so it moves on smoothly, without a
+> jump. Two different keys are needed on purpose: a key held down cannot re-enable the arm, and
+> keys pressed before the fault or while the window was frozen do not count. The
+> gripper/suction still follows the index pinch while halted.
+>
 > **Known issue:** if the arm is *paused* (state 3, e.g. from Studio), a pinch change makes the
-> SDK wait until the pause ends, which freezes the video window. Do not pause the arm from Studio
-> while the bridge runs; use the e-stop. **Still open:** no controller-side speed or workspace limits. Only run with someone
-> at the e-stop and section 3 fully ticked.
+> SDK wait until the pause ends, which freezes the video window; on Windows Ctrl+C cannot break
+> that wait. Do not pause the arm from Studio while the bridge runs; use the e-stop. If it
+> happens: end the process (Task Manager), then turn the tool off in Studio.
+>
+> **Still open:** no controller-side speed or workspace limits. Only run with someone at the
+> e-stop and section 3 fully ticked.
 
 ## Command reference
 
@@ -80,7 +85,7 @@ Pass the arm's IP on the command line. Don't change the default `--ip` in the co
 .venv\Scripts\python src\sim_bridge.py --ip <lite6-ip>
 ```
 
-The IP flows `args.ip` (`sim_bridge.py:337`) -> `RobotLink.__init__` -> `XArmAPI(self.ip)`
+The IP flows `args.ip` (`run()`) -> `RobotLink.__init__` -> `XArmAPI(self.ip)`
 (`RobotLink.connect()`). Everything else (the Docker container, `./run.sh sim-up`) is only
 for the simulator.
 
@@ -154,10 +159,10 @@ Tick every item before the first real run.
 6. Face the webcam squarely and move your **whole arm** in slow, large sweeps (the arm follows
 shoulder-to-wrist, not your hand). Don't pinch unless you mean to: pinches lock axes and fire
 the gripper. Watch the overlay status; anything other than
-   `SERVO` (for example `HALTED <code>/<code> - press E to re-enable`) means stop and investigate.
-   After an error the arm stays still until someone presses E in the video window. Before
-   pressing E: read the error, release the e-stop if it was pressed, and have the operator in a
-   neutral posture. The arm then moves from where it is towards the operator at the normal
+   `SERVO` (for example `HALTED <code>/<code> - press E then Y`) means stop and investigate.
+   After an error the arm stays still until someone presses E then Y in the video window.
+   Before pressing them: read the error, release the e-stop if it was pressed, and have the
+   operator in a neutral posture. The arm then moves from where it is towards the operator at the normal
    step limit.
 7. Increase speed and range gradually across sessions, never within the same run.
 8. End with `q` or `Esc` in the video window; `shutdown()` turns the tool off, stops the arm and
@@ -185,11 +190,13 @@ the gripper. Watch the overlay status; anything other than
 | Shaky forward/back motion | MediaPipe depth is noisy. Face the camera, improve front lighting, try `EMA_ALPHA` 0.15. |
 | Wrong direction or big wrist twists | Arm folded or near reach limit. Use more space; try `--swap-hands` if L/R is reversed. |
 | Suction keeps running after exit | Should not happen since CV4HAL-00. Turn it off in Studio or press reset, and check the console for a `[safety] stop_lite6_gripper` message. |
-| Overlay shows `HALTED <code>/<code> - press E to re-enable` | The arm reported an error and the bridge stopped sending commands. Read the code in UFACTORY Studio or with `arm.get_err_warn_code(show=True)` and consult the UFACTORY manual. Fix the cause, then press E. Nothing retries automatically. |
-| Overlay shows `HALTED re-enable failed (<error>) - press E` | Re-enabling did not leave the arm ready: the error is still there, or the arm is still stopped (e-stop pressed). The console shows the codes. Fix it in Studio and press E again, or quit and restart. |
+| Overlay shows `HALTED <code>/<code> - press E then Y` | The arm reported an error and the bridge stopped sending commands. Read the code in UFACTORY Studio or with `arm.get_err_warn_code(show=True)` and consult the UFACTORY manual. Fix the cause, then press E, then Y. Nothing retries automatically. |
+| Overlay shows `HALTED ... - press Y to confirm` | E was read; press Y within 3 s to re-enable, or wait and the prompt goes back to E then Y. |
+| Overlay shows `HALTED re-enable failed (<error>) - press E then Y` | Re-enabling did not leave the arm ready: the error is still there, or the arm is still stopped (e-stop pressed) or paused. The console shows the codes. Fix it in Studio and press E then Y again, or quit and restart. |
+| Overlay shows `SERVO THREAD STOPPED - quit and restart` | The servo loop crashed (the console shows why). Nothing is sent to the arm; quit with `q` and restart the bridge. |
 | Arm does not move but no error | Motion not enabled, wrong mode/state, or the e-stop is engaged. Check Studio, then `prepare()` / `start_servo()` order. |
-| Arm stops after a collision or e-stop | Expected: the bridge is HALTED. Release the e-stop, check the cell, put the operator in a neutral posture, wait 1.5 s and press E once. |
-| Console says `E ignored: wait until the arm has been HALTED for 1.5 s` | E came too soon after the halt (or while held). Release it and press it again. |
+| Arm stops after a collision or e-stop | Expected: the bridge is HALTED. Release the e-stop, check the cell, put the operator in a neutral posture, then press E and Y. |
+| Console says `E ignored` or `Y ignored` | E came before HALTED had been on screen for half a second, or Y came without E (or more than 3 s after it). Press E, then Y. |
 | Jittery or too-fast motion | Lower `MAX_STEP_MM`, `MAX_ANGLE_STEP_DEG` and `EMA_ALPHA`/rate; improve lighting for tracking. |
 | Works in the simulator, differs on the arm | The simulator does not model collisions, payload or controller limits; add the differences you find during the first tests to this table. |
 | `./run.sh` fails on Windows | `run.sh` is bash only. Use the PowerShell commands in the command reference. |

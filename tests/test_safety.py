@@ -1,9 +1,9 @@
 """CV4HAL-00 safety fixes: HALTED after an error, manual re-enable with resync, tool off at exit.
 
 Ticks are servo-loop iterations of the simulated clock (30 Hz). A halt on command k happens in
-tick k. run() reports the E key on every frame; `keys()` reproduces that, one frame per tick.
-REENABLE_MIN_HALT_S = 1.5 s is 45 ticks, so a press that should count is placed >= 46 ticks
-after the halt.
+tick k. run() reports the key read on every rendered frame; `keys()` reproduces that, one frame
+per tick. E counts once the halt has been on screen for 0.5 s over more than 3 frames (16 ticks
+after the halt is enough); Y must follow within 3 s (90 ticks).
 """
 import sys
 import threading
@@ -18,25 +18,33 @@ from test_robot_link import make_link, run_ticks, servo_poses
 
 RECOVERY_CALLS = {"motion_enable", "clean_error", "clean_warn"}
 PERSISTENT = {i: (1, 31) for i in range(3, 2000)}  # the fault comes back on every command
+E, Y = ord("e"), ord("y")
 
 
 def reenables(arm):
     return arm.names().count("motion_enable")
 
 
-def keys(link, pressed_ticks, ticks, extra=None):
-    """Schedule one key report per frame, like run(): pressed on `pressed_ticks`, else released.
-    Ticks listed in `extra['stall']` produce no frame at all (a stalled vision loop)."""
-    pressed = set(pressed_ticks)
-    stall = set((extra or {}).get("stall", ()))
+def keys(link, pressed, ticks, stall=(), actions=None):
+    """One key report per frame, like run(). `pressed` maps tick -> key code (or a set of ticks per
+    key via {key: iterable}); ticks in `stall` produce no frame at all (frozen vision loop)."""
+    by_tick = {}
+    for k, v in pressed.items():
+        if isinstance(k, int) and isinstance(v, int):
+            by_tick[k] = v
+        else:
+            for t in v:
+                by_tick[t] = k
+    stall = set(stall)
     schedule = {}
     for i in range(ticks):
-        if i in stall:
-            continue
-        schedule[i] = (lambda p: (lambda: link.request_reenable(p)))(i in pressed)
-    for i, action in (extra or {}).get("actions", {}).items():
-        previous = schedule.get(i)
-        schedule[i] = (lambda a, b: (lambda: (b() if b else None, a())))(action, previous)
+        acts = []
+        if i not in stall:
+            acts.append((lambda key: (lambda: link.request_reenable(key)))(by_tick.get(i)))
+        if actions and i in actions:
+            acts.append(actions[i])
+        if acts:
+            schedule[i] = (lambda fns: (lambda: [f() for f in fns]))(acts)
     return schedule
 
 
@@ -59,7 +67,7 @@ def test_error_halts_and_nothing_is_sent_for_10_simulated_seconds(monkeypatch):
 
     run_ticks(link, clock, 6 + 300, {5: take, 50: move_goal})  # 300 ticks = 10 s
     assert link.halted
-    assert link.status == "HALTED 1/31 - press E to re-enable"
+    assert link.status == "HALTED 1/31 - press E then Y"
     assert arm.calls[snapshot["calls"]:] == []
     assert not RECOVERY_CALLS & set(arm.names())
     np.testing.assert_array_equal(link.command, snapshot["command"])
@@ -75,8 +83,18 @@ def test_error_code_without_a_failing_return_also_halts(monkeypatch):
     assert len(servo_poses(arm)) == 4
 
 
+def test_a_crash_in_the_servo_thread_is_visible(monkeypatch, capsys):
+    arm = FakeArm()
+    arm.set_servo_cartesian = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("socket"))
+    link, clock = make_link(monkeypatch, arm)
+    with pytest.raises(RuntimeError):
+        run_ticks(link, clock, 10)
+    assert link.halted and link.status.startswith("SERVO THREAD STOPPED")
+    assert "servo thread stopped" in capsys.readouterr().out
+
+
 # ---------------------------------------------------------------------------------------------
-# (b) manual re-enable: once, in the servo thread, without a jump
+# (b) manual re-enable: E then Y, once, in the servo thread, without a jump
 # ---------------------------------------------------------------------------------------------
 
 def test_reenable_runs_once_and_resyncs_to_the_real_pose(monkeypatch):
@@ -85,9 +103,8 @@ def test_reenable_runs_once_and_resyncs_to_the_real_pose(monkeypatch):
     link, clock = make_link(monkeypatch, arm)
     link.set_goal([300.0, 0.0, 200.0])
     far_goal = np.array([262.0 + 150.0, 18.0, 191.0])  # 150 mm away from where the arm is
-    # second, fresh press while running normally does nothing
-    schedule = keys(link, [60, 120], 150,
-                    {"actions": {15: lambda: link.set_goal(far_goal, [10.0, 0.0, 0.0])}})
+    schedule = keys(link, {30: E, 33: Y, 100: E, 103: Y}, 150,  # the second pair: not halted
+                    actions={15: lambda: link.set_goal(far_goal, [10.0, 0.0, 0.0])})
     run_ticks(link, clock, 150, schedule)
     names = arm.names()
     assert reenables(arm) == 1 and names.count("clean_error") == 1
@@ -104,6 +121,19 @@ def test_reenable_runs_once_and_resyncs_to_the_real_pose(monkeypatch):
     assert angle_err.max() <= sim_bridge.MAX_ANGLE_STEP_DEG + 1e-9
 
 
+def test_status_prompts_for_y_after_e(monkeypatch):
+    arm = FakeArm(errors={5: (1, 31)})
+    link, clock = make_link(monkeypatch, arm)
+    seen = {}
+    schedule = keys(link, {30: E}, 60, actions={40: lambda: seen.setdefault("s", link.status)})
+    run_ticks(link, clock, 60, schedule)
+    assert seen["s"] == "HALTED 1/31 - press Y to confirm"
+    assert link.status == "HALTED 1/31 - press Y to confirm"
+    link.stop_event.clear()
+    run_ticks(link, clock, 200, keys(link, {}, 200))  # 3 s pass: back to the E prompt
+    assert link.status == "HALTED 1/31 - press E then Y"
+
+
 def test_no_catch_up_burst_after_a_slow_reenable(monkeypatch):
     """recover() talks to the controller and takes time. The loop must not then send the missed
     ticks back-to-back (each command <= 8 mm, but a burst moves the arm faster than 8 mm per
@@ -118,9 +148,9 @@ def test_no_catch_up_burst_after_a_slow_reenable(monkeypatch):
         return original()
 
     link.recover = slow_recover
-    run_ticks(link, clock, 120, keys(link, [55], 120))
+    run_ticks(link, clock, 120, keys(link, {30: E, 33: Y}, 120))
     assert reenables(arm) == 1
-    resumed = clock.sleeps[57:]
+    resumed = clock.sleeps[35:]
     assert min(resumed) >= link.period * 0.99, f"burst after re-enable: sleeps {resumed[:8]}"
 
 
@@ -136,98 +166,115 @@ def test_reenable_happens_in_the_servo_thread(monkeypatch):
 
     link.recover = spy
     pressed = threading.Event()
-    # the servo thread waits at tick 60 (2 s after the halt) until the main thread has pressed E
-    schedule = {60: lambda: pressed.wait(timeout=5)}
-    servo = threading.Thread(target=lambda: run_ticks(link, clock, 90, schedule), name="servo-under-test")
+    # frames with no key are drawn until tick 40; then the servo thread waits for the main thread
+    schedule = keys(link, {}, 40)
+    schedule[40] = lambda: pressed.wait(timeout=5)
+    servo = threading.Thread(target=lambda: run_ticks(link, clock, 80, schedule), name="servo-under-test")
     servo.start()
     gate = threading.Event()
-    while clock.ticks < 61 and servo.is_alive():
+    while clock.ticks < 41 and servo.is_alive():
         gate.wait(0.001)
-    link.request_reenable()  # main thread: only records the request
-    assert arm.names().count("clean_error") == 0, "the press itself must not touch the arm"
+    link.request_reenable(E)  # main thread: only records
+    link.request_reenable(Y)
+    assert arm.names().count("clean_error") == 0, "the key presses must not touch the arm"
     pressed.set()
     servo.join(timeout=5)
     assert recover_thread.get("name") == "servo-under-test"
     assert not link.halted
 
 
-def test_request_reenable_only_records_a_request():
-    link = sim_bridge.RobotLink("127.0.0.1", 30)
-    link.arm = FakeArm()
-    link.request_reenable(False)
-    link.request_reenable(True)
-    assert link.reenable_event.is_set() and link.arm.calls == []
+def test_key_reports_never_touch_the_arm(monkeypatch):
+    arm = FakeArm()
+    link, clock = make_link(monkeypatch, arm)
+    link.halted, link.halt_id = True, 1
+    for _ in range(10):
+        clock.now += 0.1
+        link.request_reenable(None)
+    link.request_reenable(E)
+    link.request_reenable(Y)
+    assert link.reenable_event.is_set() and arm.calls == []
 
 
-def test_reenable_request_while_running_normally_changes_nothing(monkeypatch):
+def test_e_then_y_while_running_normally_changes_nothing(monkeypatch):
     arm = FakeArm()
     link, clock = make_link(monkeypatch, arm)
     link.set_goal([300.0, 0.0, 200.0])
-    run_ticks(link, clock, 20, keys(link, [5], 20))
+    run_ticks(link, clock, 20, keys(link, {5: E, 7: Y}, 20))
     assert not RECOVERY_CALLS & set(arm.names())
     assert len(servo_poses(arm)) == 20
 
 
 # ---------------------------------------------------------------------------------------------
-# Review H1: only a deliberate, fresh press after the halt re-enables
+# Review H1 / M1: only a deliberate E then Y, after HALTED was on screen, re-enables
 # ---------------------------------------------------------------------------------------------
 
-def test_press_in_the_fault_tick_does_not_reenable(monkeypatch):
+def test_keys_pressed_before_the_fault_do_not_count(monkeypatch):
     arm = FakeArm(errors={5: (1, 31)})
     link, clock = make_link(monkeypatch, arm)
-    run_ticks(link, clock, 100, keys(link, [4], 100))  # E lands just before command 5 fails
+    run_ticks(link, clock, 100, keys(link, {3: E, 4: Y}, 100))
     assert reenables(arm) == 0 and link.halted
 
 
-def test_press_too_soon_after_the_halt_is_ignored_and_says_so(monkeypatch, capsys):
+def test_e_too_soon_after_the_halt_is_ignored_and_says_so(monkeypatch, capsys):
     arm = FakeArm(errors={5: (1, 31)})
     link, clock = make_link(monkeypatch, arm)
-    run_ticks(link, clock, 100, keys(link, [35], 100))  # 1.0 s after the halt
+    run_ticks(link, clock, 100, keys(link, {7: E, 10: Y}, 100))
     assert reenables(arm) == 0 and link.halted
-    assert "E ignored" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "E ignored" in out and "Y ignored" in out
 
 
-def test_holding_e_from_the_start_never_reenables(monkeypatch):
+def test_y_alone_or_y_too_late_does_not_reenable(monkeypatch):
+    arm = FakeArm(errors={5: (1, 31)})
+    link, clock = make_link(monkeypatch, arm)
+    run_ticks(link, clock, 300, keys(link, {40: Y, 60: E, 160: Y}, 300))  # Y 3.3 s after E
+    assert reenables(arm) == 0 and link.halted
+
+
+@pytest.mark.parametrize("held", [E, Y])
+def test_one_key_held_down_never_reenables(monkeypatch, held):
     arm = FakeArm(errors={5: (1, 31), 12: (1, 31), 19: (1, 31)})
     link, clock = make_link(monkeypatch, arm)
-    run_ticks(link, clock, 200, keys(link, range(200), 200))
+    run_ticks(link, clock, 400, keys(link, {held: range(400)}, 400))
     assert reenables(arm) == 0 and link.halted
 
 
-@pytest.mark.parametrize("repeat_delay_s", [0.25, 0.5, 0.66, 0.75, 1.0])
-def test_one_press_held_with_os_repeat_delay_reenables_once(monkeypatch, repeat_delay_s):
-    """A deliberate press, then the key held: after the OS's initial repeat delay the key repeats
-    every frame. With the fault still there, the first repeat must not re-enable again."""
+def test_e_held_with_one_y_reenables_once_even_if_the_fault_returns(monkeypatch):
+    """With the fault still there, the arm halts again right after the re-enable. E keeps
+    repeating (it re-arms), but nothing re-enables until Y is pressed again."""
     arm = FakeArm(errors=PERSISTENT)
     link, clock = make_link(monkeypatch, arm)
-    first = 60
-    repeats_from = first + int(round(repeat_delay_s * 30))
-    pressed = [first, *range(repeats_from, 400)]
-    run_ticks(link, clock, 400, keys(link, pressed, 400))
+    events = {E: [t for t in range(30, 400) if t != 40], Y: [40]}
+    run_ticks(link, clock, 400, keys(link, events, 400))
     assert reenables(arm) == 1 and link.halted
 
 
-def test_slow_key_repeat_counts_as_one_press(monkeypatch):
+def test_y_held_after_one_e_reenables_once_even_if_the_fault_returns(monkeypatch):
     arm = FakeArm(errors=PERSISTENT)
     link, clock = make_link(monkeypatch, arm)
-    pressed = list(range(60, 400, 12))  # 0.4 s between repeats (slowest common setting)
-    run_ticks(link, clock, 400, keys(link, pressed, 400))
+    run_ticks(link, clock, 400, keys(link, {E: [30], Y: range(35, 400)}, 400))
     assert reenables(arm) == 1
 
 
-def test_vision_stall_while_holding_e_is_not_a_release(monkeypatch):
-    arm = FakeArm(errors=PERSISTENT)
-    link, clock = make_link(monkeypatch, arm)
-    pressed = [60, *range(61, 400)]
-    run_ticks(link, clock, 400, keys(link, pressed, 400, {"stall": range(150, 175)}))  # 0.8 s stall
-    assert reenables(arm) == 1
-
-
-def test_release_and_fresh_press_after_holding_works(monkeypatch):
+def test_keys_queued_while_the_window_was_frozen_do_not_count(monkeypatch):
+    """The fault happens while the vision loop is stalled; E and Y queued during the stall are
+    read on the first frames after it, before HALTED could have been seen."""
     arm = FakeArm(errors={5: (1, 31)})
     link, clock = make_link(monkeypatch, arm)
-    run_ticks(link, clock, 160, keys(link, [*range(0, 40), 100], 160))  # released at 40
-    assert reenables(arm) == 1 and not link.halted
+    run_ticks(link, clock, 150, keys(link, {61: E, 62: Y}, 150, stall=range(2, 61)))
+    assert reenables(arm) == 0 and link.halted
+
+
+def test_an_arm_from_an_earlier_halt_does_not_carry_over(monkeypatch):
+    arm = FakeArm(errors={5: (1, 31)}, fail={"clean_error": 1})
+    link, clock = make_link(monkeypatch, arm)
+
+    def fix():
+        arm.fail.clear()
+
+    # E then Y fails (clean_error), the fault is fixed, then a lone Y must not re-enable
+    run_ticks(link, clock, 200, keys(link, {30: E, 33: Y, 90: Y}, 200, actions={60: fix}))
+    assert link.halted and arm.names().count("clean_error") == 1
 
 
 # ---------------------------------------------------------------------------------------------
@@ -243,8 +290,9 @@ def test_release_and_fresh_press_after_holding_works(monkeypatch):
 def test_failed_reenable_stays_halted_without_retry(monkeypatch, arm_kwargs):
     arm = FakeArm(errors={3: (1, 31)}, **arm_kwargs)
     link, clock = make_link(monkeypatch, arm)
-    run_ticks(link, clock, 300, keys(link, [60], 300))
+    run_ticks(link, clock, 300, keys(link, {30: E, 33: Y}, 300))
     assert link.halted and link.status.startswith("HALTED re-enable failed")
+    assert link.status.endswith("press E then Y")
     assert arm.names().count("clean_error") == 1, "exactly one attempt, no automatic retry"
     assert len(servo_poses(arm)) == 4
 
@@ -261,15 +309,16 @@ def test_paused_after_reenable_is_a_failure(monkeypatch):
         return code
 
     arm.set_state = to_pause
-    run_ticks(link, clock, 120, keys(link, [60], 120))
+    run_ticks(link, clock, 120, keys(link, {30: E, 33: Y}, 120))
     assert link.halted and len(servo_poses(arm)) == 4
 
 
-def test_second_press_after_a_failure_can_succeed(monkeypatch):
+def test_second_attempt_after_a_failure_can_succeed(monkeypatch):
     arm = FakeArm(errors={3: (1, 1)}, estop_latched=True)
     link, clock = make_link(monkeypatch, arm)
-    schedule = keys(link, [60, 140], 200, {"actions": {100: lambda: setattr(arm, "estop_latched", False)}})
-    run_ticks(link, clock, 200, schedule)
+    schedule = keys(link, {30: E, 33: Y, 80: E, 83: Y}, 160,
+                    actions={60: lambda: setattr(arm, "estop_latched", False)})
+    run_ticks(link, clock, 160, schedule)
     assert not link.halted and arm.names().count("clean_error") == 2
     assert len(servo_poses(arm)) > 4
 
@@ -277,37 +326,56 @@ def test_second_press_after_a_failure_can_succeed(monkeypatch):
 def test_a_warning_from_clean_error_is_not_fatal(monkeypatch):
     arm = FakeArm(errors={3: (1, 31)}, fail={"clean_error": 2})
     link, clock = make_link(monkeypatch, arm)
-    run_ticks(link, clock, 100, keys(link, [60], 100))
+    run_ticks(link, clock, 100, keys(link, {30: E, 33: Y}, 100))
     assert not link.halted
 
 
 # ---------------------------------------------------------------------------------------------
-# Review M1 / L7: nothing is sent, and no re-enable starts, once shutdown has started
+# Review M1 / M2 / L2 / L7: nothing is sent, and no re-enable continues, once shutdown started
 # ---------------------------------------------------------------------------------------------
 
-def test_stop_during_reenable_sends_no_command(monkeypatch):
+def test_stop_during_reenable_abandons_it_and_sends_nothing(monkeypatch):
     arm = FakeArm(errors={3: (1, 31)})
     link, clock = make_link(monkeypatch, arm)
 
     def stop_mid_recover(name):
-        if name == "motion_enable":
+        if name == "clean_warn":
             link.stop_event.set()
 
     arm.on_call = stop_mid_recover
-    run_ticks(link, clock, 200, keys(link, [60], 200))
-    assert reenables(arm) == 1 and len(servo_poses(arm)) == 4
+    run_ticks(link, clock, 200, keys(link, {30: E, 33: Y}, 200))
+    names = arm.names()
+    assert "clean_warn" in names and "motion_enable" not in names and "set_mode" not in names
+    assert len(servo_poses(arm)) == 4
 
 
 def test_no_reenable_starts_after_shutdown_began(monkeypatch):
     arm = FakeArm(errors={3: (1, 31)})
     link, clock = make_link(monkeypatch, arm)
 
-    def press_then_stop():
-        link.request_reenable(True)
+    def confirm_then_stop():
+        link.request_reenable(Y)
         link.stop_event.set()
 
-    run_ticks(link, clock, 200, keys(link, [], 200, {"actions": {60: press_then_stop}}))
+    run_ticks(link, clock, 200, keys(link, {30: E}, 200, actions={33: confirm_then_stop}))
     assert reenables(arm) == 0
+
+
+def test_no_command_is_sent_once_stop_is_set(monkeypatch):
+    arm = FakeArm()
+    link, clock = make_link(monkeypatch, arm)
+    real_step = sim_bridge.limit_step
+    count = {"n": 0}
+
+    def step_then_stop(*a, **k):
+        count["n"] += 1
+        if count["n"] == 21:  # first limit_step of tick 10
+            link.stop_event.set()
+        return real_step(*a, **k)
+
+    monkeypatch.setattr(sim_bridge, "limit_step", step_then_stop)
+    run_ticks(link, clock, 50)
+    assert len(servo_poses(arm)) == 10
 
 
 # ---------------------------------------------------------------------------------------------
@@ -437,6 +505,28 @@ def test_shutdown_warns_when_outputs_cannot_be_read(monkeypatch, capsys):
     assert "could not read the tool outputs back" in capsys.readouterr().out
 
 
+def test_shutdown_repeats_the_stop_if_a_reenable_was_still_running(monkeypatch, capsys):
+    arm = FakeArm()
+    link, _ = make_link(monkeypatch, arm)
+
+    class StillRunning:
+        joins = 0
+
+        def join(self, timeout=None):
+            StillRunning.joins += 1
+
+        def is_alive(self):
+            return True
+
+    link.thread = StillRunning()
+    link.shutdown()
+    assert StillRunning.joins == 2
+    assert arm.names() == ["stop_lite6_gripper", "set_state", "set_mode", "set_state",
+                           "set_state", "set_mode", "set_state", "stop_lite6_gripper",
+                           "get_tgpio_output_digital", "disconnect"]
+    assert "servo thread still running" in capsys.readouterr().out
+
+
 def test_shutdown_without_arm_is_a_no_op():
     sim_bridge.RobotLink("127.0.0.1", 30).shutdown()
 
@@ -497,8 +587,8 @@ class _Link:
     def set_goal(self, *a):
         pass
 
-    def request_reenable(self, pressed=True):
-        self.calls.append("E" if pressed else ".")
+    def request_reenable(self, key=None):
+        self.calls.append(key)
 
     def shutdown(self):
         self.calls.append("shutdown")
@@ -521,14 +611,9 @@ def _run_with_keys(monkeypatch, keys_seq, argv=()):
 
 
 @pytest.mark.parametrize("quit_key", [ord("q"), 27])
-def test_e_reports_every_frame_and_q_esc_still_quit(monkeypatch, quit_key):
-    (link,) = _run_with_keys(monkeypatch, [-1, ord("e"), -1, ord("E"), quit_key, ord("e")])
-    assert link.calls == ["connect", ".", "E", ".", "E", "shutdown"]
-
-
-def test_other_keys_masked_to_e_do_not_count(monkeypatch):
-    (link,) = _run_with_keys(monkeypatch, [0x01000045, 0xFF65, ord("q")])
-    assert link.calls == ["connect", ".", ".", "shutdown"]
+def test_every_frame_reports_its_key_and_q_esc_still_quit(monkeypatch, quit_key):
+    (link,) = _run_with_keys(monkeypatch, [-1, ord("e"), -1, ord("y"), quit_key, ord("e")])
+    assert link.calls == ["connect", 255, ord("e"), 255, ord("y"), "shutdown"]
 
 
 def test_e_in_dry_run_does_nothing(monkeypatch):
@@ -552,4 +637,4 @@ def test_help_mentions_the_reenable_key(capsys, monkeypatch):
     with pytest.raises(SystemExit):
         sim_bridge.parse_args()
     out = capsys.readouterr().out
-    assert "e re-enables" in out and "HALTED" in out
+    assert "press e, then y" in out and "HALTED" in out
