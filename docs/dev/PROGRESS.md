@@ -10,11 +10,13 @@ Parameters: `CLIP_PATH` empty · `DASHBOARD=on` · `VIDEO=on` (Corte B) · `UI_D
 ## Base
 
 CV4HAL-01 requires CV4HAL-00 merged in `main`. On 2026-11-28 CV4HAL-00 was not merged yet (its PR
-needs review), so this branch is built **on top of `fix/safety-shutdown-recovery`** and its draft
-PR is stacked on the CV4HAL-00 PR. When CV4HAL-00 merges, retarget the draft PR to `main`.
+needs review: [PR #15](https://github.com/CV4HAL/realtime-arm-retargeting/pull/15)), so this branch is
+built **on top of `fix/safety-shutdown-recovery`** and its draft PR is stacked on PR #15. When
+CV4HAL-00 merges, retarget the draft PR to `main`.
 
 The first build of this milestone (2026-11-23, on the old `main`, before the revised spec) is kept
-on branch `wip/telemetry-corte-b` / tag `cv4hal-01-precut`. It already contains Corte B work (the
+on branch `wip/telemetry-corte-b` / tag `cv4hal-01-precut` (its gate tags are
+`cv4hal-01-precut-gate-2` ... `-6`). It already contains Corte B work (the
 full analysis, the v2 operator view, the dashboard) and its review (`docs/dev/REVIEW.md` there);
 Corte B starts by porting those onto this branch.
 
@@ -24,3 +26,4 @@ Corte B starts by porting those onto this branch.
 |---|---|---|---|---|
 | G0 | Recon | PASS | `cv4hal-01-gate-0` | `docs/dev/RECON.md` answers (a)-(g) with file:line; byte layout; simulator zero-field table; backend = `raw_socket`. Characterization test committed first (`a73983a`) on the CV4HAL-00 base; red-check: `MAX_STEP_MM` 8 -> 8.5 fails the servo golden, 1 px text move fails the 3 window cases. |
 | G1 | Characterization, source, clock, bus, writer | PASS · (iii) PENDIENTE-HUMANO | `cv4hal-01-gate-1` | (i) `tests/test_characterization.py`: identical robot commands, v1 window pixels and servo-link calls (including the CV4HAL-00 halt) with telemetry off and `--record`. (ii) `tests/test_telemetry_core.py`: bus drops and exact counts with 4 concurrent producers, `recent()` under concurrent appends, writer close/columns/flush errors/no close under a live thread, session json and consent, sources (file end, loop, realtime). (iii) needs an operator clip: `.venv\Scripts\python src\analysis\overhead.py --clip <clip.mp4> --runs 5` (pass: FPS loss <= 3 %, instrumentation p95 < 0.5 ms). (iv) `tests/test_session_e2e.py`: dry-run session over FakeCapture, all 5 CSV + session.json, monotonic stamps, no camera images, writer closes when `run()` raises. |
+| G2 | Robot observer (read-only) | PASS | `cv4hal-01-gate-2` | `tests/test_robot_observer.py` (15): byte layout against hand-built packets incl. the manual's -pi errata, frame splitter resync and lookahead, truncated and reconnect counting, `sdk_callback` backend with `is_simulation`, and a read-only arm proxy that fails on any call outside `FakeArm.READ_ONLY`. Simulator (`.venv\Scripts\python tests\sim\gate2.py --seconds 60`): 30003 at 99.1 Hz, 30002 at 5.0 Hz, parsed pose vs `get_position()` 4.7e-7 mm / 2.4e-5 deg; 60 s recorded session: 6 files, 0 drops, 0 truncated, 0 reconnects, servo 1798 ticks at 29.97 Hz, 0 halts. An earlier run halted (SDK code 3, response timeout, sends up to 4.9 s behind) while a CPU-heavy fuzz probe ran on the host; gate2 now fails on any halt or servo rate < 27 Hz (red-check: that session fails). Send latency off / record / record+observer, 20 s each: 30.0 Hz in all, p50 5-8 ms, p95 17-25 ms. |
