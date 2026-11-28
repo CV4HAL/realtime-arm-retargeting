@@ -293,7 +293,7 @@ class RobotLink:
                 # from an earlier halt is ignored.
                 ok = False
                 if self.halted and self.reenable_halt_id == self.halt_id and not self.stop_event.is_set():
-                    self.status = "HALTED - re-enabling..."
+                    self._set_status("HALTED - re-enabling...")
                     ok = self.recover()
                     if not ok:
                         # The failure must be on screen before another E then Y can count.
