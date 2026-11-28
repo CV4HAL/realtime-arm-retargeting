@@ -216,3 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# CV4HAL recorded sessions (may contain data about people; never commit)
+sessions/

@@ -1,6 +1,7 @@
 import argparse
 import threading
 import time
+from pathlib import Path
 
 import cv2
 import mediapipe as mp
@@ -8,6 +9,9 @@ import numpy as np
 
 from holistic_tracking import grip_value, hand_openness, scaled_points
 from pinch import AXIS_NAMES, GESTURE_AXIS, PINCH_FINGERS, AxisLock, PinchDetector
+from sources import FrameSource
+from telemetry.clock import now_ns, seconds_to_ns
+from telemetry.records import FrameRecord, ServoTickRecord
 
 mp_holistic = mp.solutions.holistic
 mp_drawing = mp.solutions.drawing_utils
@@ -48,6 +52,7 @@ PINCH_TIP_RADIUS_PX = 9
 PINCH_LINE_THICKNESS_PX = 3
 
 WINDOW_NAME = "CV4HAL - Sim Bridge (press q to quit)"
+SESSIONS_DIR = Path(__file__).resolve().parents[1] / "sessions"
 
 
 def arm_to_offset(world_landmarks):
@@ -140,7 +145,12 @@ def wrap_angle(angles):
 
 
 class RobotLink:
-    def __init__(self, ip, rate_hz):
+    def __init__(self, ip, rate_hz, telemetry=None, observer_backend="raw_socket"):
+        # TELEMETRY: `telemetry` only observes. Every hook below takes timestamps or reads state;
+        # the values, order and rate of the commands sent to the arm are unchanged.
+        self.telemetry = telemetry
+        self.observer_backend = observer_backend
+        self.tick_idx = 0
         self.ip = ip
         self.period = 1.0 / rate_hz
         self.arm = None
@@ -174,15 +184,32 @@ class RobotLink:
     def connect(self):
         from xarm.wrapper import XArmAPI
 
-        self.status = "CONNECTING"
+        self._set_status("CONNECTING")
         # SIM-TO-REAL: no change needed, self.ip comes from --ip. On the real arm this opens a
         # connection to the physical controller, so check the IP twice before running.
         self.arm = XArmAPI(self.ip)
         if not self.arm.connected:
             raise ConnectionError(f"Could not connect to the robot at {self.ip}")
+        if self.telemetry is not None:
+            self._attach_observer()
         self.prepare()
         self.go_home()
         self.start_servo()
+
+    def _attach_observer(self):
+        from telemetry.robot_observer import RobotObserver
+
+        tel = self.telemetry
+        if tel.session is not None:
+            tel.session.update(robot_ip=self.ip)
+        tel.attach_observer(RobotObserver(tel.bus, self.ip, self.observer_backend, arm=self.arm))
+
+    def _set_status(self, status):
+        if status != self.status and self.telemetry is not None:
+            self.telemetry.bus.event("state_change", source="bridge", value=status,
+                                     previous=self.status)
+            self.telemetry.bus.update_state(bridge_status=status)
+        self.status = status
 
     def prepare(self):
         # SIM-TO-REAL: on the real arm, enable motors only after the safety checklist in
@@ -197,7 +224,7 @@ class RobotLink:
         self.arm.set_state(0)
 
     def go_home(self):
-        self.status = "HOMING"
+        self._set_status("HOMING")
         # SIM-TO-REAL: this moves the real arm immediately after connecting. Lower HOME_SPEED_DEG_S
         # for the first real run and make sure the path to the home pose is clear.
         self.arm.move_gohome(speed=HOME_SPEED_DEG_S, wait=True)
@@ -211,7 +238,7 @@ class RobotLink:
         # Keep MAX_STEP_MM / MAX_ANGLE_STEP_DEG low for the first real run (see docs/SIM_TO_REAL.md).
         self.arm.set_mode(1)
         self.arm.set_state(0)
-        self.status = "SERVO"
+        self._set_status("SERVO")
         self.thread = threading.Thread(target=self.servo_loop, daemon=True)
         self.thread.start()
 
@@ -227,10 +254,14 @@ class RobotLink:
         self.gripper_closed = closed
         if self.arm is None:
             return
+        t_start = now_ns()
         if closed:
-            self.arm.close_lite6_gripper(sync=False)
+            code = self.arm.close_lite6_gripper(sync=False)
         else:
-            self.arm.open_lite6_gripper(sync=False)
+            code = self.arm.open_lite6_gripper(sync=False)
+        if self.telemetry is not None:
+            self.telemetry.bus.event("gripper_cmd", t_ns=t_start, closed=closed,
+                                     t_return_ns=now_ns(), ret_code=code)
 
     def servo_loop(self):
         try:
@@ -238,7 +269,7 @@ class RobotLink:
         except Exception as exc:
             # A crash here must not look like a healthy SERVO or a recoverable HALTED.
             self.halted = True
-            self.status = "SERVO THREAD STOPPED - quit and restart"
+            self._set_status("SERVO THREAD STOPPED - quit and restart")
             print(f"[safety] servo thread stopped: {exc!r}", flush=True)
             raise
 
@@ -273,7 +304,10 @@ class RobotLink:
                 if ok:
                     self.halted = False
                     self.halt_note = ""
-                    self.status = "SERVO"
+                    if self.telemetry is not None:
+                        self.telemetry.bus.event("reenable", ok=True, halt_id=self.halt_id,
+                                                 resync_pose=self.command.tolist())
+                    self._set_status("SERVO")
                     # Restart the schedule: re-enabling took time, and catching up would send
                     # several commands back-to-back, faster than one step per period. Go back to
                     # the top so a shutdown that started meanwhile is seen before any command.
@@ -282,7 +316,7 @@ class RobotLink:
             if self.halted:
                 # SAFETY: while halted nothing is sent and the command does not drift towards the
                 # operator's goal, so re-enabling cannot start with a jump (Bug 2b).
-                self.status = self._halted_status()
+                self._set_status(self._halted_status())
                 next_tick += self.period
                 time.sleep(max(0.0, next_tick - time.perf_counter()))
                 continue
@@ -295,9 +329,12 @@ class RobotLink:
             angles = wrap_angle(np.asarray(self.orientation) + self.orientation_command)
             if self.stop_event.is_set():
                 break  # shutdown started: never send after it
+            tel = self.telemetry
+            t_send_start = now_ns() if tel is not None else None
             # SIM-TO-REAL: this is the call that moves the real arm (30 Hz by default). The workspace
             # limit is only the software box (BOX_CENTER_MM +/- BOX_HALF_SIZE_MM); there is no controller-side limit yet.
             code = self.arm.set_servo_cartesian([*self.command, *angles], is_radian=False)
+            t_send_end = now_ns() if tel is not None else None
             if code != 0 or self.arm.error_code != 0:
                 # SAFETY: no automatic recovery. Stay halted until the operator presses E then Y.
                 self.halt_id += 1
@@ -305,10 +342,21 @@ class RobotLink:
                 self.halt_note = ""
                 self.halted = True
                 self.reenable_event.clear()
-                self.status = self._halted_status()
+                self._set_status(self._halted_status())
                 print(f"[safety] {self.status}", flush=True)
+                if tel is not None:
+                    tel.bus.event("halted", halt_id=self.halt_id, ret_code=code,
+                                  error_code=self.arm.error_code)
             else:
-                self.status = "SERVO"
+                self._set_status("SERVO")
+            if tel is not None:
+                tel.bus.put(ServoTickRecord(
+                    tick_idx=self.tick_idx, t_scheduled_ns=seconds_to_ns(next_tick),
+                    t_send_start_ns=t_send_start, t_send_end_ns=t_send_end, goal=goal.tolist(),
+                    cmd=[*self.command.tolist(), *np.asarray(angles).tolist()], ret_code=code,
+                    error_code=self.arm.error_code, warn_code=getattr(self.arm, "warn_code", None),
+                    status=self.status))
+            self.tick_idx += 1
             next_tick += self.period
             time.sleep(max(0.0, next_tick - time.perf_counter()))
 
@@ -386,7 +434,11 @@ class RobotLink:
               and self.arm.error_code == 0 and state not in (3, 4, 5))
         if not ok:
             self.halt_note = f"re-enable failed ({self.arm.error_code})"
-            self.status = self._halted_status()
+            self._set_status(self._halted_status())
+            if self.telemetry is not None:
+                self.telemetry.bus.event("reenable", ok=False, halt_id=self.halt_id, codes=codes,
+                                         position_code=code, error_code=self.arm.error_code,
+                                         state=state)
             print(f"[safety] {self.status} codes={codes} position={code} state={state}", flush=True)
             return False
         self.command = np.asarray(pose[:3], dtype=float)
@@ -466,7 +518,7 @@ class RobotLink:
                           flush=True)
         finally:
             self._attempt("disconnect", self.arm.disconnect, errors)
-            self.status = "DISCONNECTED"
+            self._set_status("DISCONNECTED")
         if errors:
             raise errors[0]
 
@@ -543,12 +595,43 @@ def draw_overlay(image, fps, target, grip, tracking, robot_status, orientation=N
             (80, 180, 255) if clutch else (120, 230, 120))
 
 
+def _vec(values):
+    return [float(v) for v in values]
+
+
+def _landmark_xyz(lm):
+    return [float(lm.x), float(lm.y), float(lm.z)]
+
+
+def make_telemetry(args, source):
+    """Build the Telemetry facade only when recording; otherwise return None (hooks are skipped)."""
+    if not args.record:
+        return None
+    from telemetry.session import Telemetry
+
+    meta = {
+        "args": {k: (str(v) if v is not None and not isinstance(v, (bool, int, float)) else v)
+                 for k, v in sorted(vars(args).items())},
+        "source": source.describe(),
+        "consent": bool(args.consent),
+        "operator": args.operator,
+        "tag": args.tag,
+        "mode": "dry-run" if args.dry_run else "robot",
+    }
+    return Telemetry(record=True, root=args.sessions_dir, tag=args.tag, meta=meta)
+
+
 def run(args):
-    robot = None if args.dry_run else RobotLink(args.ip, args.rate)
-    cap = cv2.VideoCapture(args.camera)
+    source_spec = args.source if args.source is not None else args.camera
+    cap = FrameSource(source_spec, realtime=args.realtime, loop=args.loop)
+    tel = None
+    robot = None
     try:
+        tel = make_telemetry(args, cap)
+        robot = None if args.dry_run else RobotLink(args.ip, args.rate, telemetry=tel,
+                                                    observer_backend=args.observer)
         if not cap.isOpened():
-            raise RuntimeError(f"Could not open camera {args.camera}")
+            raise RuntimeError(f"Could not open camera {source_spec}")
         if robot is not None:
             robot.connect()
 
@@ -564,6 +647,8 @@ def run(args):
         grip = None
         fps = 0.0
         prev_time = time.perf_counter()
+        frame_idx = 0
+        was_tracking = None
 
         with mp_holistic.Holistic(
             min_detection_confidence=0.5,
@@ -571,15 +656,22 @@ def run(args):
             model_complexity=1,
         ) as holistic:
             while True:
+                rec = FrameRecord(frame_idx=frame_idx, t_grab_start_ns=now_ns()) if tel else None
                 ok, frame = cap.read()
                 if not ok:
+                    if cap.finished:
+                        break
                     continue
+                if rec is not None:
+                    rec.t_grab_end_ns = now_ns()
 
                 image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 image.flags.writeable = False
                 results = holistic.process(image)
                 image.flags.writeable = True
                 image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+                if rec is not None:
+                    rec.t_pose_end_ns = now_ns()
 
                 tracking = (results.pose_landmarks is not None
                             and results.pose_world_landmarks is not None
@@ -587,7 +679,11 @@ def run(args):
                 if tracking:
                     offset = arm_to_offset(results.pose_world_landmarks)
                     if offset is not None:
-                        target = target_filter.update(offset_to_target(offset))
+                        raw_target = offset_to_target(offset)
+                        target = target_filter.update(raw_target)
+                        if rec is not None:
+                            rec.offset = _vec(offset)
+                            rec.target_raw = _vec(raw_target)
                     else:
                         tracking = False
 
@@ -612,14 +708,20 @@ def run(args):
                         angles = hand_to_angles(left_hand, width, height)
                         if angles is not None:
                             orientation = orientation_filter.update(angles_to_offset(angles))
+                            if rec is not None:
+                                rec.lhand = _vec(angles)
 
+                if rec is not None:
+                    rec.t_map_end_ns = now_ns()
                 if robot is not None:
                     robot.set_gripper(gripper_closed)
                     robot.set_goal(commanded, orientation if args.dual_hand else None)
+                if rec is not None:
+                    rec.t_goal_set_ns = now_ns()
 
                 if results.pose_landmarks:
                     draw_arm(image, results.pose_landmarks, tracking)
-                    
+
                 for hand in (results.left_hand_landmarks, results.right_hand_landmarks):
                     if hand:
                         mp_drawing.draw_landmarks(
@@ -649,6 +751,17 @@ def run(args):
                 draw_gesture_status(image, gripper_closed, lock_axis)
                 cv2.imshow(WINDOW_NAME, image)
 
+                if rec is not None:
+                    rec.t_render_end_ns = now_ns()
+                    _fill_frame_record(rec, results, tracking, target, commanded, gesture,
+                                       lock_axis, gripper_closed, orientation, clutch, args)
+                    if was_tracking is not None and tracking != was_tracking:
+                        tel.bus.event("tracking_regained" if tracking else "tracking_lost",
+                                      t_ns=rec.t_pose_end_ns, frame_idx=frame_idx)
+                    was_tracking = tracking
+                    tel.bus.put(rec)
+                frame_idx += 1
+
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), 27):
                     break
@@ -658,16 +771,46 @@ def run(args):
                     robot.request_reenable(key)
     finally:
         # SAFETY: shut the robot down (tool off, stop) first, so a slow or failing camera release
-        # cannot keep it from running.
+        # cannot keep it from running. Telemetry is closed last, whatever else failed.
         try:
-            if robot is not None:
-                robot.shutdown()
+            try:
+                if robot is not None:
+                    robot.shutdown()
+            finally:
+                cap.release()
+                cv2.destroyAllWindows()
         finally:
-            cap.release()
-            cv2.destroyAllWindows()
+            if tel is not None:
+                tel.close()
+                if tel.session is not None:
+                    print(f"session saved: {tel.session.path}")
 
 
-def parse_args():
+def _fill_frame_record(rec, results, tracking, target, commanded, gesture, lock_axis,
+                       gripper_closed, orientation, clutch, args):
+    rec.tracking = tracking
+    if results.pose_landmarks is not None:
+        lm = results.pose_landmarks.landmark
+        rec.vis_shoulder = float(lm[PoseLandmark.RIGHT_SHOULDER.value].visibility)
+        rec.vis_elbow = float(lm[PoseLandmark.RIGHT_ELBOW.value].visibility)
+        rec.vis_wrist = float(lm[PoseLandmark.RIGHT_WRIST.value].visibility)
+        rec.wr_img = _landmark_xyz(lm[PoseLandmark.RIGHT_WRIST.value])
+    if results.pose_world_landmarks is not None:
+        wl = results.pose_world_landmarks.landmark
+        rec.sh_w = _landmark_xyz(wl[PoseLandmark.RIGHT_SHOULDER.value])
+        rec.el_w = _landmark_xyz(wl[PoseLandmark.RIGHT_ELBOW.value])
+        rec.wr_w = _landmark_xyz(wl[PoseLandmark.RIGHT_WRIST.value])
+    rec.target_filt = _vec(target)
+    rec.commanded = _vec(commanded)
+    rec.gesture = gesture
+    rec.axis_lock = AXIS_NAMES[lock_axis] if lock_axis is not None else None
+    rec.gripper_cmd = bool(gripper_closed)
+    if args.dual_hand:
+        rec.orient_offset = _vec(orientation)
+        rec.clutch = bool(clutch.engaged)
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="CV4HAL MediaPipe to UFACTORY Lite 6 bridge",
         epilog="Keys in the video window: q or Esc quits (the gripper/suction is turned off on "
@@ -678,7 +821,7 @@ def parse_args():
     # SIM-TO-REAL: Real Lite 6. Uncomment this line (and comment the one above) to connect to the real arm.
     # parser.add_argument("--ip", default="192.168.1.XXX", help="robot or simulator IP")  # replace XXX with the Lite 6 IP (docs/SIM_TO_REAL.md, section 1)
     # SIM-TO-REAL: Alternatively, leave the default alone and pass the IP at run time: ./run.sh sim --ip <lite6-ip>
-    parser.add_argument("--camera", type=int, default=0, help="camera index")
+    parser.add_argument("--camera", type=int, default=0, help="camera index (alias of --source N)")
     parser.add_argument("--rate", type=float, default=SERVO_RATE_HZ, help="servo rate in Hz")
     parser.add_argument("--dual-hand", action="store_true",
                         help="left hand sets the TCP orientation, closed fist freezes it")
@@ -686,7 +829,26 @@ def parse_args():
                         help="swap the left and right hand assignment")
     parser.add_argument("--dry-run", action="store_true",
                         help="run tracking and compute targets without connecting to the robot")
-    return parser.parse_args()
+
+    src = parser.add_argument_group("input")
+    src.add_argument("--source", default=None,
+                     help="camera index or path to a video file (overrides --camera)")
+    src.add_argument("--realtime", action="store_true",
+                     help="video files: play at the file's FPS instead of as fast as possible")
+    src.add_argument("--loop", action="store_true", help="video files: restart at the end")
+
+    rec = parser.add_argument_group("recording (nothing is written without --record)")
+    rec.add_argument("--record", action="store_true",
+                     help="write a session folder under --sessions-dir (see docs/TELEMETRY.md)")
+    rec.add_argument("--consent", action="store_true",
+                     help="the operator gave written consent to be recorded (stored in session.json)")
+    rec.add_argument("--tag", default=None, help="short label appended to the session folder")
+    rec.add_argument("--operator", default=None, help="pseudonymous operator id (no real names)")
+    rec.add_argument("--sessions-dir", default=str(SESSIONS_DIR),
+                     help="where session folders go (default: sessions/ in the repository)")
+    rec.add_argument("--observer", choices=("raw_socket", "sdk_callback"), default="raw_socket",
+                     help="how controller reports are read (docs/TELEMETRY.md)")
+    return parser.parse_args(argv)
 
 
 if __name__ == "__main__":

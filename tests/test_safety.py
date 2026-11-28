@@ -602,6 +602,9 @@ class _Capture:
     def read(self):
         return True, np.zeros((48, 64, 3), np.uint8)
 
+    def get(self, prop):
+        return 0.0
+
     def release(self):
         if _Capture.order is not None:
             _Capture.order.append("cap.release")

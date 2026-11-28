@@ -63,7 +63,7 @@ def run_bridge(monkeypatch, flags, extra_flags=()):
     return [_round(list(c)) for c in robot.calls], digests
 
 
-def run_servo(monkeypatch):
+def run_servo(monkeypatch, telemetry=None):
     """Drive RobotLink against FakeArm: connect sequence, a goal schedule over 40 servo ticks with
     two failing commands (12 and 13: the link must HALT and stay halted), gripper changes, then
     shutdown. Returns the FakeArm call log."""
@@ -81,7 +81,11 @@ def run_servo(monkeypatch):
     started = []
     monkeypatch.setattr(threading.Thread, "start", lambda self: started.append(self))
 
-    link = sim_bridge.RobotLink("127.0.0.1", 30)
+    if telemetry is not None:
+        monkeypatch.setattr(sim_bridge.RobotLink, "_attach_observer", lambda self: None)
+        link = sim_bridge.RobotLink("127.0.0.1", 30, telemetry=telemetry)
+    else:
+        link = sim_bridge.RobotLink("127.0.0.1", 30)
     link.connect()
     assert len(started) == 1 and started[0]._target == link.servo_loop
     arm = arm_box["arm"]
@@ -151,9 +155,22 @@ def _assert_close(actual, expected, path="root"):
         assert actual == expected, path
 
 
+TELEMETRY_MODES = {
+    "off": lambda tmp: [],
+    "record": lambda tmp: ["--record", "--sessions-dir", str(tmp), "--tag", "golden"],
+}
+
+
+@pytest.mark.parametrize("mode", sorted(TELEMETRY_MODES))
 @pytest.mark.parametrize("name", sorted(SCENARIOS))
-def test_bridge_commands_match_golden(monkeypatch, name):
-    calls, digests = run_bridge(monkeypatch, SCENARIOS[name])
+def test_bridge_commands_match_golden(monkeypatch, tmp_path, name, mode):
+    if REGEN and mode != "off":
+        pytest.skip("golden is generated with telemetry off")
+    calls, digests = run_bridge(monkeypatch, SCENARIOS[name], TELEMETRY_MODES[mode](tmp_path))
+    if mode == "record":
+        (session,) = list(tmp_path.iterdir())
+        frames = (session / "frames.csv").read_text(encoding="utf-8").splitlines()
+        assert len(frames) == FRAMES + 1, "one row per frame plus the header"
     assert len(digests) == FRAMES
     golden = _load_golden()
     if REGEN:
@@ -167,8 +184,22 @@ def test_bridge_commands_match_golden(monkeypatch, name):
         assert digests == recorded[name], "v1 window pixels changed"
 
 
-def test_servo_link_matches_golden(monkeypatch):
-    calls = run_servo(monkeypatch)
+@pytest.mark.parametrize("mode", ["off", "record"])
+def test_servo_link_matches_golden(monkeypatch, tmp_path, mode):
+    tel = None
+    if mode == "record":
+        from telemetry.session import Telemetry
+
+        tel = Telemetry(record=True, root=tmp_path, tag="servo")
+    calls = run_servo(monkeypatch, tel)
+    if tel is not None:
+        tel.close()
+        ticks = (tel.session.path / "servo.csv").read_text(encoding="utf-8").splitlines()
+        assert len(ticks) == 13 + 1, "one row per servo command sent (13 before the halt)"
+        events = (tel.session.path / "events.csv").read_text(encoding="utf-8")
+        assert "halted" in events and "gripper_cmd" in events
+        if REGEN:
+            return
     golden = _load_golden()
     if REGEN:
         golden["servo"] = calls
