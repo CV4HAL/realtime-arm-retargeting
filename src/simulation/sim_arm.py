@@ -30,6 +30,14 @@ BIN_RIM_MM = 43.0
 
 # SDK codes the bridge can see
 CODE_OK, CODE_ERROR, CODE_NOT_READY = 0, 1, 9
+# controller error codes the simulation raises (telemetry/codes.py has the labels)
+ERR_COLLISION, ERR_SELF_COLLISION, ERR_JOINT_LIMIT, ERR_OTHER = 31, 22, 23, 29
+COLLISION_THRESHOLD_N = 60.0
+QUIET_FRACTION, QUIET_S = 0.2, 0.2      # "the contact is gone": < 20 % of the threshold for 0.2 s
+JOINT_LIMIT_MARGIN_DEG = 0.1
+FAULT_CHECK_HZ = 100
+REBOUND_MM = 5.0                         # like the xArm's collision rebound
+_BAD_STATE = ("mjWARN_BADQPOS", "mjWARN_BADQVEL", "mjWARN_BADQACC")
 STATE_MOVING, STATE_READY, STATE_PAUSED, STATE_STOPPED = 1, 2, 3, 4
 
 
@@ -61,6 +69,14 @@ class SimArm:
         self._hold_q = None
         self._thread = None
         self._stop = threading.Event()
+        self.collision_threshold_n = COLLISION_THRESHOLD_N
+        self.fault_hold_qpos = None
+        self._quiet_since = None
+        self._check_every = max(1, self.physics_hz // FAULT_CHECK_HZ)
+        self._part_geoms = frozenset(g for g in range(self.model.ngeom)
+                                     if self.model.geom_bodyid[g] == self.sm.part_body)
+        self._limits = self.model.jnt_range[list(self.sm.arm_joint_ids)].copy()
+        self._bad_warnings = [int(getattr(mujoco.mjtWarning, w)) for w in _BAD_STATE]
         self.reset(seed)
         if realtime:
             self._start_thread()
@@ -74,10 +90,106 @@ class SimArm:
         with self.lock:
             for _ in range(int(n)):
                 self._control()
+                self._last_finite = (self.data.qpos.copy(), self.data.act.copy())
+                bad_before = self._bad_count()
                 mujoco.mj_step(self.model, self.data)
                 self._step_count += 1
+                # MuJoCo resets the data itself on a non-finite state and counts a warning
+                unstable = self._bad_count() != bad_before or not (
+                    np.all(np.isfinite(self.data.qpos)) and np.all(np.isfinite(self.data.qvel)))
+                if unstable:
+                    self._restore_finite()
+                    self._fault(ERR_OTHER, rebound=False)
+                elif self._step_count % self._check_every == 0:
+                    self._check_faults()
                 if self._step_count % self.report_every == 0:
                     self._report()
+
+    # -- faults -------------------------------------------------------------------------------
+    def _check_faults(self):
+        force = self.robot_contact_force()
+        if force < QUIET_FRACTION * self.collision_threshold_n:
+            if self._quiet_since is None:
+                self._quiet_since = self.sim_time_s
+        else:
+            self._quiet_since = None
+        if self.error_code:
+            return
+        if force > self.collision_threshold_n:
+            self._fault(ERR_COLLISION)
+            return
+        if self.robot_self_contact_force() > self.collision_threshold_n:
+            self._fault(ERR_SELF_COLLISION, rebound=False)
+            return
+        if self._at_joint_limit():
+            self._fault(ERR_JOINT_LIMIT)
+
+    def _at_joint_limit(self):
+        q = self._arm_q()
+        margin = np.radians(JOINT_LIMIT_MARGIN_DEG)
+        if np.any(q < self._limits[:, 0] + margin) or np.any(q > self._limits[:, 1] - margin):
+            return True
+        d = self.data
+        arm = set(self.sm.arm_joint_ids)
+        limit = int(mujoco.mjtConstraint.mjCNSTR_LIMIT_JOINT)
+        return any(d.efc_type[i] == limit and d.efc_id[i] in arm for i in range(d.nefc))
+
+    def _bad_count(self):
+        return sum(int(self.data.warning[w].number) for w in self._bad_warnings)
+
+    def _fault(self, code, rebound=True):
+        """Like the controller: latch the error and stop. A collision also backs the TCP off by
+        REBOUND_MM along the contact normal, so the arm stops pressing (holding the exact
+        measured pose would keep the penetration force)."""
+        self.error_code = code
+        self.state = STATE_STOPPED
+        self._motion = None
+        self._servo_q = None
+        q = self._arm_q()
+        away = self._away_from_contacts() if rebound and code == ERR_COLLISION else None
+        if away is not None:
+            pos, R = self.data.site_xpos[self.sm.tcp_site] * 1000.0, self.data.site_xmat[self.sm.tcp_site].reshape(3, 3)
+            result = solve_ik(self.sm, self.data, pos + away * REBOUND_MM, matrix_to_rpy(R), q, max_iter=20)
+            q = result.q_rad
+        self._hold_q = q
+        self.data.ctrl[:6] = q
+        self.fault_hold_qpos = q.copy()
+
+    def _away_from_contacts(self):
+        """Unit vector pushing the robot out of its contacts (force-weighted), or None."""
+        f = np.zeros(6)
+        total = np.zeros(3)
+        for i in range(self.data.ncon):
+            c = self.data.contact[i]
+            robot1, robot2 = c.geom1 in self.sm.robot_geom_ids, c.geom2 in self.sm.robot_geom_ids
+            if robot1 == robot2:
+                continue
+            other = c.geom2 if robot1 else c.geom1
+            if other in self._part_geoms:
+                continue
+            mujoco.mj_contactForce(self.model, self.data, i, f)
+            normal = c.frame[:3]              # points from geom1 to geom2
+            total += (-normal if robot1 else normal) * abs(f[0])
+        n = np.linalg.norm(total)
+        return total / n if n > 1e-9 else None
+
+    def _restore_finite(self):
+        qpos, act = getattr(self, "_last_finite", (None, None))
+        if qpos is None:
+            mujoco.mj_resetData(self.model, self.data)
+        else:
+            self.data.qpos[:] = qpos
+            self.data.act[:] = act
+        self.data.qvel[:] = 0.0
+        self.data.qacc_warmstart[:] = 0.0
+        mujoco.mj_forward(self.model, self.data)
+
+    def contact_is_gone(self):
+        with self.lock:
+            if self.robot_contact_force() >= QUIET_FRACTION * self.collision_threshold_n:
+                self._quiet_since = None
+                return False
+            return self._quiet_since is not None and self.sim_time_s - self._quiet_since >= QUIET_S
 
     def _start_thread(self):
         raise NotImplementedError("real-time stepping arrives with the bridge integration")
@@ -183,7 +295,11 @@ class SimArm:
 
     # -- XArmAPI surface ----------------------------------------------------------------------
     def clean_error(self):
+        """Clears the error, except a collision whose contact is still there (it comes back on
+        the real arm too); the call itself succeeds, as in the SDK."""
         with self.lock:
+            if self.error_code == ERR_COLLISION and not self.contact_is_gone():
+                return CODE_OK
             self.error_code = 0
         return CODE_OK
 
@@ -328,6 +444,9 @@ class SimArm:
                 self.seed = int(seed)
             rng = np.random.default_rng(self.seed)
             mujoco.mj_resetData(self.model, self.data)
+            self.error_code = 0
+            self.fault_hold_qpos = None
+            self._quiet_since = None
             q_home = np.radians(self.sm.home_qpos_deg)
             self.data.qpos[self.sm.arm_qpos_adr] = q_home
             self.data.ctrl[:6] = q_home
@@ -364,12 +483,25 @@ class SimArm:
         inside = np.all(np.abs(part[:2] - b[:2]) <= BIN_INNER_HALF_MM - PART_HALF_MM)
         return bool(inside and b[2] < part[2] < b[2] + BIN_RIM_MM)
 
+    def robot_self_contact_force(self):
+        """Total normal force (N) between two robot or tool geoms (MuJoCo already ignores
+        parent-child pairs)."""
+        with self.lock:
+            total = 0.0
+            f = np.zeros(6)
+            for i in range(self.data.ncon):
+                c = self.data.contact[i]
+                if c.geom1 in self.sm.robot_geom_ids and c.geom2 in self.sm.robot_geom_ids:
+                    mujoco.mj_contactForce(self.model, self.data, i, f)
+                    total += abs(f[0])
+            return float(total)
+
     def robot_contact_force(self):
         """Total normal force (N) on robot or tool geoms from anything but the part."""
         with self.lock:
             total = 0.0
             f = np.zeros(6)
-            part_geoms = {g for g in range(self.model.ngeom) if self.model.geom_bodyid[g] == self.sm.part_body}
+            part_geoms = self._part_geoms
             for i in range(self.data.ncon):
                 c = self.data.contact[i]
                 robot = c.geom1 in self.sm.robot_geom_ids, c.geom2 in self.sm.robot_geom_ids
