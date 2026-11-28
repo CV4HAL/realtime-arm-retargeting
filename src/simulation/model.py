@@ -5,6 +5,7 @@ Calibration: the published URDF's link offsets are a few tenths of a millimetre 
 controller's nominal ones. Setting them to the nominal values makes MuJoCo's forward kinematics
 match the UFACTORY controller to 0.003 mm (tests/fixtures/lite6_fk_ufactory.json).
 """
+import warnings
 from dataclasses import dataclass
 
 import mujoco
@@ -54,6 +55,10 @@ def _arm_spec(tool, calibrate):
     if calibrate:
         for name, pos in CALIBRATED_OFFSETS.items():
             spec.body(name).pos = list(pos)
+    # The controller compensates gravity; without this the position servos sag ~0.3 deg (2 mm).
+    for body in spec.bodies:
+        if body.name.startswith(("link", "gripper", "vacuum", "suction")):
+            body.gravcomp = 1.0
     if tool == "suction":
         _add_suction(spec)
     elif tool == "none":
@@ -70,13 +75,11 @@ def _add_suction(spec):
                  meshname="vacuum_gripper_lite", contype=0, conaffinity=0, group=2,
                  rgba=[0.92, 0.92, 0.92, 1])
     cup.add_geom(name="vacuum_gripper_lite_c", type=mujoco.mjtGeom.mjGEOM_MESH,
-                 meshname="vacuum_gripper_lite_c", group=3, mass=0, density=0)
-    tip = cup.add_body(name="suction_tip", pos=[0, 0, SUCTION_TCP_M - 0.002], mass=0.005,
-                       inertia=[1e-7, 1e-7, 1e-7], explicitinertial=True)
-    tip.add_geom(name="suction_tip", type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[0.008, 0.002, 0],
-                 rgba=[0.15, 0.15, 0.15, 1], friction=[1.2, 0.005, 0.0001])
+                 meshname="vacuum_gripper_lite_c", group=3, mass=0, density=0,
+                 friction=[1.2, 0.005, 0.0001])
     cup.add_site(name="tcp", pos=[0, 0, SUCTION_TCP_M])
-    act = spec.add_actuator(name="suction", trntype=mujoco.mjtTrn.mjTRN_BODY, target="suction_tip")
+    # Adhesion acts on the contacts of the cup body: its collision mesh is what touches the part.
+    act = spec.add_actuator(name="suction", trntype=mujoco.mjtTrn.mjTRN_BODY, target="vacuum_cup")
     act.set_to_adhesion(gain=SUCTION_GAIN_N)
     act.ctrlrange = [0, 1]
 
@@ -88,16 +91,24 @@ def build_model(tool="suction", scene=True, calibrate=True):
     if scene:
         root = mujoco.MjSpec.from_file(str(SIM_SCENES / "pick_place.xml"))
         root.option.integrator = arm.option.integrator
-        root.attach(arm, frame=root.worldbody.add_frame(name="arm_mount", pos=[0, 0, 0]))
+        # prefix="" keeps the arm's names (joint1, link6, tcp...); the default prefixes them with "/"
+        with warnings.catch_warnings():  # we never save the combined model, so this is harmless
+            warnings.filterwarnings("ignore", message="Attaching a spec with an empty prefix")
+            root.attach(arm, prefix="", frame=root.worldbody.add_frame(name="arm_mount", pos=[0, 0, 0]))
         spec = root
     else:
         spec = arm
-    model = spec.compile()
+    with warnings.catch_warnings():  # we never save the combined model, so this is harmless
+        warnings.filterwarnings("ignore", message="Attaching a spec with an empty prefix")
+        model = spec.compile()
     return _describe(model, tool)
 
 
-def _id(model, kind, name):
-    return mujoco.mj_name2id(model, kind, name)
+def _id(model, kind, name, required=True):
+    i = mujoco.mj_name2id(model, kind, name)
+    if i < 0 and required:
+        raise KeyError(f"model has no {kind.name[6:].lower()} named {name!r}")
+    return i
 
 
 def _describe(model, tool):
@@ -105,6 +116,9 @@ def _describe(model, tool):
     joints = tuple(_id(model, O.mjOBJ_JOINT, f"joint{i}") for i in range(1, 7))
     tcp_name = {"suction": "tcp", "gripper": "end_effector", "none": "tcp"}[tool]
     actuator = {"suction": "suction", "gripper": "gripper"}.get(tool)
+    for i, j in enumerate(joints):  # SimArm writes the arm targets to ctrl[0:6]
+        if model.actuator_trnid[i, 0] != j:
+            raise ValueError(f"actuator {i} does not drive joint{i + 1}")
     base = _id(model, O.mjOBJ_BODY, "link_base")
     robot_bodies = {b for b in range(model.nbody) if model.body_rootid[b] == base}
     robot_geoms = frozenset(g for g in range(model.ngeom)
@@ -117,9 +131,9 @@ def _describe(model, tool):
         tcp_site=_id(model, O.mjOBJ_SITE, tcp_name),
         tcp_offset_mm={"suction": SUCTION_TCP_M, "gripper": GRIPPER_TCP_M, "none": 0.0}[tool] * 1000,
         tool_actuator=_id(model, O.mjOBJ_ACTUATOR, actuator) if actuator else -1,
-        part_body=_id(model, O.mjOBJ_BODY, "part"),
-        part_joint=_id(model, O.mjOBJ_JOINT, "part_free"),
-        bin_body=_id(model, O.mjOBJ_BODY, "bin"),
-        scene_camera=_id(model, O.mjOBJ_CAMERA, "scene"),
+        part_body=_id(model, O.mjOBJ_BODY, "part", required=False),
+        part_joint=_id(model, O.mjOBJ_JOINT, "part_free", required=False),
+        bin_body=_id(model, O.mjOBJ_BODY, "bin", required=False),
+        scene_camera=_id(model, O.mjOBJ_CAMERA, "scene", required=False),
         robot_geom_ids=robot_geoms,
     )

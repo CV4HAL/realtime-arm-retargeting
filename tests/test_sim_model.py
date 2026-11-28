@@ -100,3 +100,16 @@ def test_availability_flag():
 
     assert simulation.is_available() is True
     assert (simulation.SIM_ASSETS / "lite6.xml").exists()
+
+
+@pytest.mark.parametrize("tool", ["suction", "gripper"])
+def test_scene_keeps_the_arm_names_and_indices(tool):
+    """Attaching the arm into the scene must not rename it (the default prefix would)."""
+    sm = build_model(tool=tool)
+    names = {sm.model.joint(j).name for j in sm.arm_joint_ids}
+    assert names == {f"joint{i}" for i in range(1, 7)}
+    data = at_home(sm)
+    data.ctrl[:6] = np.radians(sm.home_qpos_deg)
+    for _ in range(int(0.5 / sm.model.opt.timestep)):
+        mujoco.mj_step(sm.model, data)
+    np.testing.assert_allclose(np.degrees(data.qpos[sm.arm_qpos_adr]), sm.home_qpos_deg, atol=0.05)
