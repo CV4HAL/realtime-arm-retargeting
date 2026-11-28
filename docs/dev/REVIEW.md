@@ -2,9 +2,9 @@
 
 ## Review setup
 
-- **Reviewer:** a subagent with no build context. It had the diff `c4562a0..3776ae5`, the rules (observe only, never block, privacy, failure isolation, `halted`/`reenable` events, no new dependencies, accurate docs) and read-only access. It could also use the simulator at 127.0.0.1.
+- **Reviewer:** a subagent with no build context. It had the diff `c09a8e9..9e134cc`, the rules (observe only, never block, privacy, failure isolation, `halted`/`reenable` events, no new dependencies, accurate docs) and read-only access. It could also use the simulator at 127.0.0.1.
 - **Date:** 2026-11-28.
-- **Fixes:** commit `42b6bd8`. The fix for each finding was red-checked: the new test fails with the fix reverted.
+- **Fixes:** commit `dde9d82`. The fix for each finding was red-checked: the new test fails with the fix reverted.
 
 ## Result
 
