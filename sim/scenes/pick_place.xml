@@ -1,0 +1,41 @@
+<!-- Pick-and-place scene for the Lite 6 (the arm is attached in code by src/simulation/model.py).
+     Base frame: the arm base at the origin, metres. The bridge's workspace box is centre
+     (0.25, 0, 0.20), half sizes (0.10, 0.15, 0.10): the platform puts the task inside it. -->
+<mujoco model="lite6 pick-place">
+  <visual>
+    <headlight diffuse="0.55 0.55 0.55" ambient="0.35 0.35 0.35" specular="0 0 0"/>
+    <global azimuth="135" elevation="-25" offwidth="1280" offheight="960"/>
+  </visual>
+
+  <asset>
+    <texture type="2d" name="floor_tex" builtin="checker" mark="edge" rgb1="0.86 0.88 0.91"
+      rgb2="0.80 0.82 0.86" markrgb="0.70 0.72 0.76" width="300" height="300"/>
+    <material name="floor" texture="floor_tex" texuniform="true" texrepeat="6 6"/>
+    <material name="platform" rgba="0.93 0.94 0.96 1"/>
+    <material name="part" rgba="0.12 0.25 0.65 1"/>
+    <material name="bin" rgba="0.35 0.38 0.45 1"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0.3 -0.4 1.4" dir="-0.1 0.3 -1" directional="true"/>
+    <geom name="floor" type="plane" size="0 0 0.05" material="floor"/>
+    <geom name="platform" type="box" pos="0.25 0 0.045" size="0.11 0.20 0.045" material="platform"/>
+
+    <body name="part" pos="0.25 -0.06 0.106">
+      <freejoint name="part_free"/>
+      <geom name="part" type="box" size="0.015 0.015 0.015" mass="0.05" friction="1.0 0.005 0.0001"
+        material="part"/>
+    </body>
+
+    <body name="bin" pos="0.25 0.12 0.09">
+      <geom name="bin_floor" type="box" pos="0 0 0.003" size="0.06 0.06 0.003" material="bin"/>
+      <geom name="bin_wall_n" type="box" pos="0 0.058 0.023" size="0.06 0.002 0.020" material="bin"/>
+      <geom name="bin_wall_s" type="box" pos="0 -0.058 0.023" size="0.06 0.002 0.020" material="bin"/>
+      <geom name="bin_wall_e" type="box" pos="0.058 0 0.023" size="0.002 0.06 0.020" material="bin"/>
+      <geom name="bin_wall_w" type="box" pos="-0.058 0 0.023" size="0.002 0.06 0.020" material="bin"/>
+    </body>
+
+    <body name="workspace_target" pos="0.25 0 0.15"/>
+    <camera name="scene" mode="targetbody" target="workspace_target" pos="0.78 -0.52 0.58" fovy="45"/>
+  </worldbody>
+</mujoco>
