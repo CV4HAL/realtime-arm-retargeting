@@ -38,6 +38,14 @@ Run all commands from the repository root.
 | Bridge to real arm | `./run.sh sim --ip <lite6-ip>` | `.venv\Scripts\python src\sim_bridge.py --ip <lite6-ip>` |
 | Ping the arm | `ping -c 3 <lite6-ip>` | `ping <lite6-ip>` |
 | Stop simulator | `./run.sh sim-down` | `docker stop uf_software` |
+| Record a session (simulator) | `./run.sh sim --record --tag run3 --operator op-02` | `.venv\Scripts\python src\sim_bridge.py --ip 127.0.0.1 --record --tag run3 --operator op-02` |
+| Replay a video, no robot | `./run.sh sim --dry-run --record --source clips/op.mp4 --realtime` | `.venv\Scripts\python src\sim_bridge.py --dry-run --record --source clips\op.mp4 --realtime` |
+| Vision-loop rate of a session | `./run.sh analyze sessions/<id>` | `.venv\Scripts\python src\analysis\report.py sessions\<id>` |
+
+Recording is optional and observe-only; see [`docs/TELEMETRY.md`](TELEMETRY.md). With `--record`
+the observer opens two extra **read-only** connections to the controller's report ports (30003
+and 30002). If a controller refuses them, use `--observer sdk_callback` (no extra connection,
+5 Hz only). Session folders go to `sessions/`, which is git-ignored: never commit one.
 
 `run.sh` is a bash script, so it doesn't work in PowerShell. On Windows, call the venv's Python directly.
 
