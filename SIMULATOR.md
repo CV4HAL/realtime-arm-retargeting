@@ -134,7 +134,9 @@ Each detected hand is labelled `L` or `R` on its wrist in the mirrored video
 window. Raise your left hand and check that the `L` label follows it; if the
 labels are reversed, add `--swap-hands`.
 
-Press `q` or `Esc` in the video window to stop the arm, return to position
-mode and disconnect. The workspace box and smoothing limits are constants at
+Press `q` or `Esc` in the video window to turn the gripper/suction off, stop the arm, return
+to position mode and disconnect. If the robot reports an error, the bridge stops sending
+motion commands and shows `HALTED ... press E then Y`; press `e`, then `y` within 3 s, to
+re-enable. It never re-enables by itself. The workspace box and smoothing limits are constants at
 the top of `src/sim_bridge.py`. Watch the arm in UFACTORY Studio at
 `http://127.0.0.1:18333`.
