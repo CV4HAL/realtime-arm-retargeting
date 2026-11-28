@@ -35,6 +35,8 @@ def _cell(value):
     if isinstance(value, bool):
         return int(value)
     if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return ""  # not available, never a number
         return f"{value:.6g}" if abs(value) >= 1e5 or (value != 0 and abs(value) < 1e-3) else f"{value:.4f}"
     return value
 

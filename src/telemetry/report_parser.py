@@ -108,11 +108,35 @@ class FrameSplitter:
     """
 
     MAX_LEN = 1024
+    STALL_BYTES = 2 * MAX_LEN  # skipped without a packet: forget the expected length
 
     def __init__(self):
         self.buffer = bytearray()
-        self.dropped = 0
+        self.dropped = 0  # bytes skipped (corruption or a cut packet)
         self.expected = None
+        self.skipped_since_packet = 0
+        self.resets = 0
+        self.discards = 0  # runs of skipped bytes: about one per cut or corrupt packet
+
+    def _skip(self):
+        if self.skipped_since_packet == 0:
+            self.discards += 1
+        del self.buffer[0]
+        self.dropped += 1
+        self.skipped_since_packet += 1
+        if self.expected is not None and self.skipped_since_packet > self.STALL_BYTES:
+            # The packet size may have changed: learn it again instead of skipping forever.
+            self.expected = None
+            self.resets += 1
+            self.skipped_since_packet = 0
+
+    def _next_header_prefix_ok(self, offset):
+        """The 1-4 bytes after a packet are the start of the next length field."""
+        if self.expected is None:
+            return False
+        head = struct.pack(">I", self.expected)
+        tail = bytes(self.buffer[offset:])
+        return head[:len(tail)] == tail
 
     def _plausible(self, size):
         if size < DEVELOP_MIN or size > self.MAX_LEN:
@@ -129,28 +153,26 @@ class FrameSplitter:
         packets = []
         while len(self.buffer) >= 5:
             if not self._header_ok(0):
-                del self.buffer[0]
-                self.dropped += 1
+                self._skip()
                 continue
             size = length_of(self.buffer)
             if len(self.buffer) < size:
                 break
             rest = len(self.buffer) - size
-            if 0 < rest < 5:
+            if 0 < rest < 5 and not self._next_header_prefix_ok(size):
                 break  # wait until the next header is complete before trusting this one
             if rest >= 5 and not self._header_ok(size):
-                del self.buffer[0]  # what follows is not a packet: this one is corrupt
-                self.dropped += 1
+                self._skip()  # what follows is not a packet: this one is corrupt
                 continue
             packets.append(bytes(self.buffer[:size]))
             del self.buffer[:size]
             self.expected = size
+            self.skipped_since_packet = 0
         return packets
 
     def close(self):
         """Bytes left when the connection ends are an incomplete packet: count and discard."""
         leftover = len(self.buffer)
         self.buffer.clear()
-        if leftover:
-            self.dropped += 1
+        self.dropped += leftover
         return leftover

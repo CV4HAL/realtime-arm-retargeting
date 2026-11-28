@@ -1,7 +1,7 @@
 """SessionWriter: one daemon thread that drains the bus into CSV files.
 
 Flushes every FLUSH_S seconds and again on close, so a crash loses at most that much. It writes
-nothing to the robot and never blocks a producer.
+nothing to the robot and never blocks a producer. Events are drained before rows on every pass.
 """
 import csv
 import json
@@ -14,6 +14,7 @@ from telemetry.records import RECORD_TYPES, EventRecord
 
 FLUSH_S = 0.5
 DROP_REPORT_S = 1.0
+ROW_WAIT_S = 0.05
 
 
 class SessionWriter:
@@ -47,8 +48,9 @@ class SessionWriter:
         last_flush = last_drops = time.monotonic()
         try:
             while not self.stop_event.is_set():
+                self._drain_events()
                 try:
-                    item = self.bus.queue.get(timeout=0.1)
+                    item = self.bus.queue.get(timeout=ROW_WAIT_S)
                 except queue.Empty:
                     item = None
                 if item is not None:
@@ -64,12 +66,24 @@ class SessionWriter:
         except BaseException as exc:  # the writer must never die silently
             self.error = repr(exc)
 
+    def _record_error(self, exc):
+        self.error = self.error or repr(exc)
+
     def _write(self, item):
         try:
             self.writers[item.STREAM].writerow(item.row())
             self.rows[item.STREAM] += 1
         except Exception as exc:  # a bad record must not kill the writer
-            self.error = repr(exc)
+            self._record_error(exc)
+
+    def _drain_events(self):
+        while self.bus.overflow:
+            self._write(self.bus.overflow.popleft())
+        while True:
+            try:
+                self._write(self.bus.event_queue.get_nowait())
+            except queue.Empty:
+                return
 
     def _report_drops(self):
         drops = self.bus.drop_counts()
@@ -84,21 +98,28 @@ class SessionWriter:
             try:
                 handle.flush()
             except OSError as exc:
-                self.error = repr(exc)
+                self._record_error(exc)
 
     def _drain(self):
         while True:
+            self._drain_events()
             try:
                 self._write(self.bus.queue.get_nowait())
             except queue.Empty:
-                break
+                if not self.bus.overflow and self.bus.event_queue.empty():
+                    break
         self._flush()
 
-    def close(self, timeout=5.0):
+    def close(self, timeout=5.0, final=None):
         """Stop, write everything still queued, close the files. Safe to call twice.
 
+        `final` is an optional callable returning one last record, written directly after the
+        drain and the last drops report, so it is the last row and can never be dropped.
+
         If the thread does not stop in time the files are left open (closing them under a live
-        writer would lose rows silently) and the problem is recorded in `error`."""
+        writer would lose rows silently) and the problem is recorded in `error`. A failure to
+        close one file (a full disk raises on the final flush) is recorded and the others are
+        still closed."""
         if all(handle.closed for handle in self.files.values()):
             return
         if self.thread.is_alive():
@@ -110,7 +131,15 @@ class SessionWriter:
         else:
             self._drain()
         self._report_drops()
+        if final is not None:
+            try:
+                self._write(final())
+            except Exception as exc:
+                self._record_error(exc)
         self._flush()
         for handle in self.files.values():
             if not handle.closed:
-                handle.close()
+                try:
+                    handle.close()
+                except OSError as exc:
+                    self._record_error(exc)

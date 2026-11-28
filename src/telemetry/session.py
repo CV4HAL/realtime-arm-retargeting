@@ -1,19 +1,21 @@
 """Session folders and the Telemetry facade that sim_bridge talks to.
 
 `Telemetry` owns the bus, the optional session folder + writer and the optional robot observer.
-It exists only when some telemetry consumer is on (--record, --ui v2, --dashboard); otherwise
-sim_bridge keeps `tel = None` and every hook is skipped.
+It exists only with --record; otherwise sim_bridge keeps `tel = None` and every hook is
+skipped.
 """
 import json
 import platform
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from telemetry import clock
 from telemetry.bus import TelemetryBus
+from telemetry.records import EventRecord
 from telemetry.writer import SessionWriter
 
 SCHEMA_VERSION = 1
@@ -94,11 +96,21 @@ class Session:
     def update(self, **values):
         self.meta.update(values)
 
-    def write_meta(self):
-        tmp = self.path / "session.json.tmp"
-        tmp.write_text(json.dumps(self.meta, indent=2, sort_keys=True, default=str) + "\n",
-                       encoding="utf-8")
-        tmp.replace(self.path / "session.json")
+    def write_meta(self, attempts=5):
+        text = json.dumps(self.meta, indent=2, sort_keys=True, default=str) + "\n"
+        tmp, target = self.path / "session.json.tmp", self.path / "session.json"
+        tmp.write_text(text, encoding="utf-8")
+        for _ in range(attempts):
+            try:
+                tmp.replace(target)
+                return
+            except PermissionError:  # Windows: another process (antivirus, a viewer) holds it
+                time.sleep(0.05)
+        target.write_text(text, encoding="utf-8")  # not atomic, but the data is not lost
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 class Telemetry:
@@ -111,6 +123,7 @@ class Telemetry:
         self.observer = None
         self.frame_idx = 0
         self.closed = False
+        self.close_errors = []
         self.bus.event("session_start", id=self.session.meta["id"] if self.session else None)
 
     @property
@@ -121,19 +134,38 @@ class Telemetry:
         self.observer = observer
         observer.start()
 
+    def _step(self, label, action):
+        """One close step: a failure (disk full, a locked file) is recorded, never raised, so
+        the remaining steps still run and session.json says what went wrong."""
+        try:
+            action()
+        except Exception as exc:
+            self.close_errors.append(f"{label}: {exc!r}")
+            print(f"[telemetry] {label} failed: {exc!r}", flush=True)
+
     def close(self):
+        """Stop the observer, write session_stop as the last row, close the files, finalise
+        session.json. Never raises."""
         if self.closed:
             return
         self.closed = True
         if self.observer is not None:
-            self.observer.stop()
+            self._step("stop observer", self.observer.stop)
             if self.session is not None:
-                self.session.update(robot=self.observer.summary())
-        self.bus.event("session_stop", drops=self.bus.drop_counts())
-        if self.writer is not None:
-            self.writer.close()
-            self.session.update(
-                stopped_utc=datetime.now(timezone.utc).isoformat(),
-                rows=dict(self.writer.rows), drops=self.bus.drop_counts(),
-                writer_error=self.writer.error)
-            self.session.write_meta()
+                self._step("observer summary",
+                           lambda: self.session.update(robot=self.observer.summary()))
+        if self.writer is None:
+            self._step("session_stop", lambda: self.bus.event("session_stop",
+                                                              drops=self.bus.drop_counts()))
+            return
+
+        def session_stop():
+            return EventRecord(clock.now_ns(), "session_stop",
+                               json.dumps({"drops": self.bus.drop_counts()}, sort_keys=True))
+
+        self._step("close writer", lambda: self.writer.close(final=session_stop))
+        self.session.update(
+            stopped_utc=datetime.now(timezone.utc).isoformat(),
+            rows=dict(self.writer.rows), drops=self.bus.drop_counts(),
+            writer_error=self.writer.error, close_errors=list(self.close_errors))
+        self._step("write session.json", self.session.write_meta)

@@ -15,7 +15,8 @@ view v2 and the dashboard are **Corte B** and are not in this build (see
 # Windows (PowerShell): simulator, recording a session tagged "run3"
 .venv\Scripts\python src\sim_bridge.py --record --tag run3 --operator op-02
 
-# Replay a video instead of the camera (no robot), at the file's FPS
+# Replay a video instead of the camera (no robot), at the file's FPS. Keep operator clips in
+# clips/ (git-ignored, like *.mp4/*.avi/*.mov/*.mkv): they are person data, never commit them.
 .venv\Scripts\python src\sim_bridge.py --dry-run --record --source clips\operator.mp4 --realtime
 
 # Vision-loop rate of a session
@@ -51,7 +52,7 @@ refuse to start without `--consent`; the check is already in `telemetry.session.
 
 | File | Rate | One row per |
 |---|---|---|
-| `session.json` | once (rewritten at close) | the session: git sha and dirty flag, library versions, platform, args, source, consent, operator, clock anchor, robot firmware and stream counters, row and drop counts, writer error |
+| `session.json` | once (rewritten at close) | the session: git sha and dirty flag, library versions, platform, args, source, consent, operator, clock anchor, robot firmware and per-stream counters (`packets`, `truncated` packets, `bytes_skipped`, `resyncs`, `handler_errors`, `reconnects`), row and drop counts, `writer_error`, `close_errors` |
 | `frames.csv` | camera rate | processed camera frame |
 | `servo.csv` | 30 Hz | servo command sent to the controller (none while HALTED: nothing is sent) |
 | `robot_fast.csv` | ~100 Hz | controller report from port 30003 |
@@ -59,7 +60,7 @@ refuse to start without `--consent`; the check is already in `telemetry.session.
 | `events.csv` | irregular | event |
 | `summary.json` | once | written by `report.py` |
 
-An empty cell means *not available*, never zero.
+An empty cell means *not available*, never zero (NaN and infinity are written as empty too).
 
 ### Units and frames
 
@@ -122,15 +123,19 @@ port with a `set_*` call. Both break the observe-only rule (details in
 
 | Kind | When |
 |---|---|
-| `session_start`, `session_stop` | first and last row; `session_stop` carries the drop counters |
+| `session_start`, `session_stop` | first and last row; `session_stop` is written by the writer itself after everything else, carries the final drop counters and is never dropped |
 | `gripper_cmd` | the bridge sent open/close: `closed`, `t_return_ns` (when the SDK call returned), `ret_code` |
-| `halted` | the link halted after a robot error (CV4HAL-00): `halt_id`, `ret_code`, `error_code` |
-| `reenable` | the operator pressed E then Y and the re-enable ran: `ok: true` with `resync_pose` (the pose the command restarts from), or `ok: false` with the codes |
+| `halted` | the link halted after a robot error (CV4HAL-00): `halt_id`, `ret_code`, `error_code` (the same values the halt decision used) |
+| `reenable` | the operator pressed E then Y: `ok: true` with `resync_xyz` (mm, where the command restarts from) and `resync_orientation_offset` (deg); or `ok: false` with `reason: "not ready"` (codes, `position_code`, `error_code`, `state`) or `reason: "abandoned"` (a shutdown started during the attempt) |
 | `state_change` | `source: bridge` for the status shown in the overlay (`SERVO`, `HALTED ...`, `HALTED - re-enabling...`); `source: controller` for mode changes and motion-state changes other than the routine 1 ↔ 2 (moving/ready) toggling, which stays in `robot_fast.csv` |
 | `error`, `warn` | controller error or warning code changed, with the decoded label (`C31 Collision Caused Abnormal Current`) |
 | `tracking_lost`, `tracking_regained` | the right arm stopped or started being tracked |
 | `drops` | records were dropped because the writer queue was full (counts per stream) |
-| `observer` | report stream started, disconnected or reconnected |
+| `observer` | `status: "started"` (the observer, once); per port `connected`, `disconnected` (with `reason`; not logged when the bridge itself stops the observer), `reconnected` (with the count), `handler_error` (a packet that could not be handled; first one and every 1000th) |
+
+Events have their own queue, drained before the other rows, and `session_start`, `session_stop`,
+`halted` and `reenable` are never dropped. Rows are in the order they were written, which can
+differ slightly from time order: sort by `t_ns`.
 
 ## Clocks and uncertainty
 
@@ -138,7 +143,10 @@ port with a `set_*` call. Both break the observe-only rule (details in
   `clock_anchor` pairs it with UTC once (`perf_ns`, `utc_ns`, and the skew of that pairing).
 - **The controller's reports carry no timestamp of their own**: bytes 1-4 are the packet length.
   They are stamped when they arrive on the host, so they include network and TCP jitter.
-- Packets that arrive in the same `recv()` share a stamp.
+- A packet is stamped by the `recv()` that completes it, and packets completed by the same
+  `recv()` share a stamp. Rarely, when the next packet's header is cut short and its first bytes
+  do not match the expected length, the packet waits for the next `recv()` (one report period
+  late at most).
 - **The 5 Hz stream limits the time resolution of anything only it reports** (errors, warnings,
   temperatures) to about 200 ms. Mode and motion state are also in the 100 Hz stream.
 - `t_grab_end_ns - t_grab_start_ns` is only the `read()` call. Camera exposure and driver
@@ -209,10 +217,18 @@ one rate.
 
 - **Observe only.** `tests/test_characterization.py` pins the commands sent to the robot, the v1
   window pixels and the servo-link calls (including a CV4HAL-00 halt) on the code before
-  telemetry existed, and checks them with telemetry off and with `--record`.
-  `tests/test_robot_observer.py` runs the observer behind a proxy that fails on any call outside a
-  read-only list, and scans `src/telemetry` and `src/analysis` for any write method of `XArmAPI`.
+  telemetry existed, and checks them with telemetry off and with `--record`. In those tests the
+  robot observer is not attached (the bridge test uses a fake link); the observer is tested on
+  its own: `tests/test_robot_observer.py` runs it behind a proxy that fails on any call outside a
+  read-only list, and scans `src/telemetry` and `src/analysis` for any `XArmAPI` command
+  (`set_*`, `get_*`, ...). With the observer attached, `tests/sim/gate2.py` checks the servo rate
+  and that the bridge never halts in the simulator, not the commands themselves.
+- **Telemetry failures stay in telemetry.** A failing hook in the servo thread switches telemetry
+  off for the link and is printed once; the servo loop and its commands do not change
+  (`tests/test_telemetry_safety_events.py`). Closing a session never raises: a full disk or a
+  locked `session.json` is recorded in `writer_error` / `close_errors`
+  (`tests/test_telemetry_failures.py`).
 - **Never blocks the control threads.** Producers only `put_nowait` onto a bounded queue; when it is
   full the record is dropped and counted (`drops` events and `session.json`).
 - **Privacy.** Nothing is written without `--record`. Corte A writes no camera image at all.
-  `sessions/` is git-ignored. Never commit a session.
+  `sessions/`, `clips/` and video files are git-ignored. Never commit a session or a clip.

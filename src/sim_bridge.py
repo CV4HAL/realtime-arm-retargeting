@@ -206,10 +206,22 @@ class RobotLink:
 
     def _set_status(self, status):
         if status != self.status and self.telemetry is not None:
-            self.telemetry.bus.event("state_change", source="bridge", value=status,
-                                     previous=self.status)
-            self.telemetry.bus.update_state(bridge_status=status)
+            self._tel(lambda bus: (bus.event("state_change", source="bridge", value=status,
+                                             previous=self.status),
+                                   bus.update_state(bridge_status=status)))
         self.status = status
+
+    def _tel(self, hook):
+        """Run a telemetry hook. TELEMETRY: a failing hook must never stop the servo thread or
+        change control: it is reported once and telemetry is switched off for this link."""
+        tel = self.telemetry
+        if tel is None:
+            return
+        try:
+            hook(tel.bus)
+        except Exception as exc:
+            self.telemetry = None
+            print(f"[telemetry] hook failed, robot telemetry off: {exc!r}", flush=True)
 
     def prepare(self):
         # SIM-TO-REAL: on the real arm, enable motors only after the safety checklist in
@@ -259,9 +271,9 @@ class RobotLink:
             code = self.arm.close_lite6_gripper(sync=False)
         else:
             code = self.arm.open_lite6_gripper(sync=False)
-        if self.telemetry is not None:
-            self.telemetry.bus.event("gripper_cmd", t_ns=t_start, closed=closed,
-                                     t_return_ns=now_ns(), ret_code=code)
+        t_return = now_ns()
+        self._tel(lambda bus: bus.event("gripper_cmd", t_ns=t_start, closed=closed,
+                                        t_return_ns=t_return, ret_code=code))
 
     def servo_loop(self):
         try:
@@ -304,9 +316,10 @@ class RobotLink:
                 if ok:
                     self.halted = False
                     self.halt_note = ""
-                    if self.telemetry is not None:
-                        self.telemetry.bus.event("reenable", ok=True, halt_id=self.halt_id,
-                                                 resync_pose=self.command.tolist())
+                    self._tel(lambda bus: bus.event(
+                        "reenable", ok=True, halt_id=self.halt_id,
+                        resync_xyz=self.command.tolist(),
+                        resync_orientation_offset=np.asarray(self.orientation_command).tolist()))
                     self._set_status("SERVO")
                     # Restart the schedule: re-enabling took time, and catching up would send
                     # several commands back-to-back, faster than one step per period. Go back to
@@ -335,27 +348,30 @@ class RobotLink:
             # limit is only the software box (BOX_CENTER_MM +/- BOX_HALF_SIZE_MM); there is no controller-side limit yet.
             code = self.arm.set_servo_cartesian([*self.command, *angles], is_radian=False)
             t_send_end = now_ns() if tel is not None else None
-            if code != 0 or self.arm.error_code != 0:
+            error_code = self.arm.error_code  # read once: the halt, the reason and the logs agree
+            if code != 0 or error_code != 0:
                 # SAFETY: no automatic recovery. Stay halted until the operator presses E then Y.
                 self.halt_id += 1
-                self.halt_reason = f"{code}/{self.arm.error_code}"
+                self.halt_reason = f"{code}/{error_code}"
                 self.halt_note = ""
                 self.halted = True
                 self.reenable_event.clear()
                 self._set_status(self._halted_status())
                 print(f"[safety] {self.status}", flush=True)
-                if tel is not None:
-                    tel.bus.event("halted", halt_id=self.halt_id, ret_code=code,
-                                  error_code=self.arm.error_code)
+                halt_id = self.halt_id
+                self._tel(lambda bus: bus.event("halted", halt_id=halt_id, ret_code=code,
+                                                error_code=error_code))
             else:
                 self._set_status("SERVO")
             if tel is not None:
-                tel.bus.put(ServoTickRecord(
-                    tick_idx=self.tick_idx, t_scheduled_ns=seconds_to_ns(next_tick),
-                    t_send_start_ns=t_send_start, t_send_end_ns=t_send_end, goal=goal.tolist(),
-                    cmd=[*self.command.tolist(), *np.asarray(angles).tolist()], ret_code=code,
-                    error_code=self.arm.error_code, warn_code=getattr(self.arm, "warn_code", None),
-                    status=self.status))
+                warn_code = getattr(self.arm, "warn_code", None)
+                record = dict(tick_idx=self.tick_idx, t_scheduled_ns=seconds_to_ns(next_tick),
+                              t_send_start_ns=t_send_start, t_send_end_ns=t_send_end,
+                              goal=goal.tolist(),
+                              cmd=[*self.command.tolist(), *np.asarray(angles).tolist()],
+                              ret_code=code, error_code=error_code, warn_code=warn_code,
+                              status=self.status)
+                self._tel(lambda bus: bus.put(ServoTickRecord(**record)))
             self.tick_idx += 1
             next_tick += self.period
             time.sleep(max(0.0, next_tick - time.perf_counter()))
@@ -422,6 +438,8 @@ class RobotLink:
         for step in steps:
             if self.stop_event.is_set():
                 print("[safety] re-enable abandoned: shutting down", flush=True)
+                self._tel(lambda bus: bus.event("reenable", ok=False, halt_id=self.halt_id,
+                                                reason="abandoned", codes=list(codes)))
                 return False
             codes.append(step())
         code, pose = self.arm.get_position()
@@ -435,10 +453,10 @@ class RobotLink:
         if not ok:
             self.halt_note = f"re-enable failed ({self.arm.error_code})"
             self._set_status(self._halted_status())
-            if self.telemetry is not None:
-                self.telemetry.bus.event("reenable", ok=False, halt_id=self.halt_id, codes=codes,
-                                         position_code=code, error_code=self.arm.error_code,
-                                         state=state)
+            error_code = self.arm.error_code
+            self._tel(lambda bus: bus.event("reenable", ok=False, halt_id=self.halt_id,
+                                            reason="not ready", codes=codes, position_code=code,
+                                            error_code=error_code, state=state))
             print(f"[safety] {self.status} codes={codes} position={code} state={state}", flush=True)
             return False
         self.command = np.asarray(pose[:3], dtype=float)
@@ -627,11 +645,11 @@ def run(args):
     tel = None
     robot = None
     try:
-        tel = make_telemetry(args, cap)
-        robot = None if args.dry_run else RobotLink(args.ip, args.rate, telemetry=tel,
-                                                    observer_backend=args.observer)
         if not cap.isOpened():
             raise RuntimeError(f"Could not open camera {source_spec}")
+        tel = make_telemetry(args, cap)  # after the source opened: no empty session folder
+        robot = None if args.dry_run else RobotLink(args.ip, args.rate, telemetry=tel,
+                                                    observer_backend=args.observer)
         if robot is not None:
             robot.connect()
 
@@ -781,9 +799,12 @@ def run(args):
                 cv2.destroyAllWindows()
         finally:
             if tel is not None:
-                tel.close()
-                if tel.session is not None:
-                    print(f"session saved: {tel.session.path}")
+                try:
+                    tel.close()
+                    if tel.session is not None:
+                        print(f"session saved: {tel.session.path}")
+                except Exception as exc:  # telemetry must not turn a clean exit into a crash
+                    print(f"[telemetry] close failed: {exc!r}", flush=True)
 
 
 def _fill_frame_record(rec, results, tracking, target, commanded, gesture, lock_axis,

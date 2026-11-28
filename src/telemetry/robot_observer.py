@@ -90,7 +90,10 @@ class _StreamReader(threading.Thread):
         self.port = port
         self.kind = kind
         self.packets = 0
-        self.truncated = 0
+        self.truncated = 0      # packets cut short or unparseable
+        self.bytes_skipped = 0  # bytes discarded while resynchronising
+        self.resyncs = 0        # times the expected packet length had to be learnt again
+        self.handler_errors = 0
         self.reconnects = 0
         self.sock = None
 
@@ -102,10 +105,14 @@ class _StreamReader(threading.Thread):
                                                      timeout=CONNECT_TIMEOUT_S)
                 self.sock.settimeout(RECV_TIMEOUT_S)
                 attempt = 0
+                self.observer.bus.event("observer", port=self.port,
+                                        status="reconnected" if self.reconnects else "connected",
+                                        reconnects=self.reconnects)
                 self._read(self.sock)
             except OSError as exc:
-                self.observer.bus.event("observer", port=self.port, status="disconnected",
-                                        reason=type(exc).__name__)
+                if not self.observer.stop_event.is_set():  # our own stop() is not an outage
+                    self.observer.bus.event("observer", port=self.port, status="disconnected",
+                                            reason=type(exc).__name__)
             finally:
                 if self.sock is not None:
                     try:
@@ -130,6 +137,7 @@ class _StreamReader(threading.Thread):
             if not data:
                 if splitter.close():
                     self.truncated += 1
+                self._count(splitter)
                 raise ConnectionError("report socket closed")
             for packet in splitter.feed(data):
                 try:
@@ -137,8 +145,20 @@ class _StreamReader(threading.Thread):
                     self.packets += 1
                 except TruncatedPacket:
                     self.truncated += 1
-            self.truncated += splitter.dropped
-            splitter.dropped = 0
+                except Exception as exc:  # a parser bug must not end the stream silently
+                    self.handler_errors += 1
+                    if self.handler_errors == 1 or self.handler_errors % 1000 == 0:
+                        self.observer.bus.event("observer", port=self.port, status="handler_error",
+                                                reason=repr(exc), count=self.handler_errors)
+            self._count(splitter)
+
+    def _count(self, splitter):
+        self.truncated += splitter.discards
+        splitter.discards = 0
+        self.bytes_skipped += splitter.dropped
+        splitter.dropped = 0
+        self.resyncs += splitter.resets
+        splitter.resets = 0
 
     def stop(self):
         sock = self.sock
@@ -198,6 +218,8 @@ class RobotObserver:
             "observer_backend": self.backend,
             "firmware": self.firmware,
             "streams": {r.port: {"packets": r.packets, "truncated": r.truncated,
+                                 "bytes_skipped": r.bytes_skipped, "resyncs": r.resyncs,
+                                 "handler_errors": r.handler_errors,
                                  "reconnects": r.reconnects} for r in self.readers},
             "sdk_callbacks": self.callbacks,
         }

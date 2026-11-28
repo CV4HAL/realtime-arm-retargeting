@@ -45,7 +45,8 @@ Run all commands from the repository root.
 Recording is optional and observe-only; see [`docs/TELEMETRY.md`](TELEMETRY.md). With `--record`
 the observer opens two extra **read-only** connections to the controller's report ports (30003
 and 30002). If a controller refuses them, use `--observer sdk_callback` (no extra connection,
-5 Hz only). Session folders go to `sessions/`, which is git-ignored: never commit one.
+5 Hz only). Session folders go to `sessions/` and operator clips to `clips/`; both are
+git-ignored: never commit them.
 
 `run.sh` is a bash script, so it doesn't work in PowerShell. On Windows, call the venv's Python directly.
 

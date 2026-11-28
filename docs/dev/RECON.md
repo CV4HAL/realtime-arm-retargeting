@@ -82,9 +82,9 @@ and 10 s captures from the Docker simulator (`danielwang123321/uf-ubuntu-docker`
   30000 stream after `set_tgpio_monitor_params` (`wrapper/xarm_api.py:4693-4708`), which is a write.
 - The Lite 6 vacuum gripper has an air-pressure feedback line (manual §4.1, "Low or Normal").
 - **Decision:** the observer does not read tool IO. Polling 502 contends the lock that
-  `set_servo_cartesian` uses, and enabling 30000 is a `set_*` call; both break R1. The "real" gripper
-  state in the operator view is therefore labelled *not observed*, and P3 measures the delay
-  externally (see `docs/MEASUREMENT_PROTOCOLS.md`). `robot_rich.csv` has no `end_io_*` columns.
+  `set_servo_cartesian` uses, and enabling 30000 is a `set_*` call; both break R1. The gripper
+  state is therefore not observed; its delay has to be measured externally (a Corte B protocol).
+  `robot_rich.csv` has no `end_io_*` columns.
 
 ### (g) When the report drops
 

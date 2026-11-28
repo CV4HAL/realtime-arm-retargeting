@@ -1,6 +1,7 @@
 """Phase 2: report parser, error codes and the read-only robot observer."""
 import ast
 import csv
+import json
 import math
 import re
 import socket
@@ -108,7 +109,7 @@ def test_splitter_reassembles_and_skips_garbage():
     # a packet left incomplete when the connection closes is counted, not raised
     assert splitter.feed(c[:300]) == []
     before = splitter.dropped
-    assert splitter.close() == 300 and splitter.dropped == before + 1
+    assert splitter.close() == 300 and splitter.dropped == before + 300  # bytes, not packets
 
 
 def test_parser_matches_sdk_parser_on_captured_frames():
@@ -226,12 +227,15 @@ def test_sdk_callback_backend_is_read_only():
 
 def test_telemetry_source_never_calls_robot_writes():
     """Static guarantee: no telemetry, UI or analysis module calls a controller write."""
+    # get_* too: those are commands on the controller's command port, which shares a lock with
+    # set_servo_cartesian (docs/dev/RECON.md (f)). Telemetry only reads the report streams.
     prefix = re.compile(r"^(set_|move_|clean_|motion_enable|open_|close_|stop_|emergency|reset|"
-                        r"vc_|save_|load_|config_|calibrate|start_|run_|send_)")
+                        r"vc_|save_|load_|config_|calibrate|start_|run_|send_|get_)")
     xarm_api = pytest.importorskip("xarm.wrapper").XArmAPI
     writes = {name for name in dir(xarm_api) if prefix.match(name)}
     assert {"set_servo_cartesian", "set_mode", "set_state", "motion_enable", "clean_error",
-            "move_gohome", "open_lite6_gripper", "set_tgpio_digital"} <= writes
+            "move_gohome", "open_lite6_gripper", "set_tgpio_digital", "get_position",
+            "get_err_warn_code"} <= writes
     offenders = []
     for folder in ("telemetry", "ui", "analysis"):
         for path in sorted((SRC / folder).rglob("*.py")):
@@ -373,3 +377,59 @@ def test_routine_motion_state_toggles_are_not_events():
     t.update(0, mode=1)
     changes = [e.detail_json for e in bus.recent("events")]
     assert len(changes) == 4  # 5->2, 2->4, 4->2, mode 0->1
+
+
+# ---------------------------------------------------------------------------------------------
+# Review fixes: event accuracy (H2), stamps (H2.6), stalls (L1)
+# ---------------------------------------------------------------------------------------------
+
+def observer_events(bus):
+    return [json.loads(e.detail_json) for e in bus.recent("events") if e.kind == "observer"]
+
+
+def test_observer_logs_connections_and_no_outage_on_its_own_stop():
+    server = FakeReportServer([make_packet(135)] * 200, 200)
+    bus = TelemetryBus(record=False)
+    observer = RobotObserver(bus, "127.0.0.1", ports={"develop": server.port, "rich": 1}).start()
+    try:
+        wait_for_packets(type("O", (), {"readers": observer.readers[:1]})(), 10, timeout=5)
+    finally:
+        observer.stop()
+        server.close()
+    fast = [e for e in observer_events(bus) if e.get("port") == server.port]
+    assert {"status": "connected", "port": server.port, "reconnects": 0} in fast
+    assert not any(e["status"] == "disconnected" for e in fast), fast
+
+
+def test_observer_logs_a_reconnect():
+    server = FakeReportServer([make_packet(135)] * 5, 100)  # closes after 5 packets
+    bus = TelemetryBus(record=False)
+    observer = RobotObserver(bus, "127.0.0.1", ports={"develop": server.port, "rich": 1}).start()
+    try:
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and not any(
+                e["status"] == "reconnected" for e in observer_events(bus)):
+            time.sleep(0.05)
+    finally:
+        observer.stop()
+        server.close()
+    statuses = [e["status"] for e in observer_events(bus) if e.get("port") == server.port]
+    assert "disconnected" in statuses and "reconnected" in statuses
+
+
+def test_a_packet_is_emitted_by_the_recv_that_completes_it():
+    a, b = make_packet(135, cmd_cache=1), make_packet(135, cmd_cache=2)
+    splitter = FrameSplitter()
+    assert splitter.feed(a + b) == [a, b]
+    c, d = make_packet(135, cmd_cache=3), make_packet(135, cmd_cache=4)
+    assert splitter.feed(c + d[:3]) == [c], "the next header is cut short, but its start matches"
+    assert splitter.feed(d[3:]) == [d]
+
+
+def test_a_change_of_packet_length_does_not_stall_the_stream():
+    splitter = FrameSplitter()
+    assert len(splitter.feed(make_packet(87) * 3)) == 3
+    out = []
+    for _ in range(40):
+        out += splitter.feed(make_packet(135))
+    assert len(out) >= 20 and splitter.expected == 135 and splitter.resets == 1

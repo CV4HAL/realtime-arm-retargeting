@@ -1,11 +1,14 @@
 """TelemetryBus: the only thing the control threads touch. It never blocks.
 
-Producers call `put(record)`. If the bounded queue is full the record is dropped and counted per
-stream; the writer emits a `drops` event every second while drops keep happening. Every record
-is also appended to a small per-stream ring buffer that live consumers read.
+Producers call `put(record)`. Rows go to a bounded queue; if it is full the record is dropped and
+counted per stream, and the writer emits a `drops` event every second while drops keep happening.
+Events have their own smaller queue, so a flood of 100 Hz rows cannot crowd them out, and the
+events that matter most (`CRITICAL_EVENTS`) are never dropped: if even the event queue is full
+they wait in an overflow list (a few per session, so it stays small). Every record is also
+appended to a small per-stream ring buffer that live consumers read.
 
-Camera frames never go through this queue: a frame is ~1 MB, so a slow consumer could hold GBs
-in a queue sized for rows. Video (Corte B) gets its own bounded per-stream queue.
+Camera frames never go through this bus: a frame is ~1 MB, so a slow consumer could hold GBs in
+a queue sized for rows. Video (Corte B) gets its own bounded queue.
 """
 import itertools
 import json
@@ -17,12 +20,16 @@ from telemetry.clock import now_ns
 from telemetry.records import STREAMS, EventRecord
 
 QUEUE_SIZE = 20000
+EVENT_QUEUE_SIZE = 5000
+CRITICAL_EVENTS = frozenset({"session_start", "session_stop", "halted", "reenable"})
 RING_SIZE = {"frames": 300, "servo": 600, "robot_fast": 1500, "robot_rich": 60, "events": 200}
 
 
 class TelemetryBus:
-    def __init__(self, queue_size=QUEUE_SIZE, record=True):
+    def __init__(self, queue_size=QUEUE_SIZE, record=True, event_queue_size=EVENT_QUEUE_SIZE):
         self.queue = queue.Queue(maxsize=queue_size) if record else None
+        self.event_queue = queue.Queue(maxsize=event_queue_size) if record else None
+        self.overflow = deque()  # critical events that did not fit; drained first by the writer
         self.rings = {name: deque(maxlen=size) for name, size in RING_SIZE.items()}
         self.drops = {name: 0 for name in STREAMS}
         self.counts = {name: 0 for name in STREAMS}
@@ -35,10 +42,14 @@ class TelemetryBus:
         self.rings[stream].append(record)
         dropped = False
         if self.queue is not None:
+            target = self.event_queue if stream == "events" else self.queue
             try:
-                self.queue.put_nowait(record)
+                target.put_nowait(record)
             except queue.Full:
-                dropped = True
+                if stream == "events" and record.kind in CRITICAL_EVENTS:
+                    self.overflow.append(record)  # deque.append never blocks
+                else:
+                    dropped = True
         with self._count_lock:  # several producer threads: keep the counts exact
             self.counts[stream] += 1
             if dropped:

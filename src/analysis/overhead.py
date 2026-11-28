@@ -66,7 +66,7 @@ def capture_results(clip, limit=None):
 
 
 def instrumentation_cost(results, dual_hand):
-    """Per-frame cost (ms) of exactly what run() adds when recording: 7 stamps, the record, put."""
+    """Per-frame cost (ms) of exactly what run() adds when recording: 6 stamps, the record, put."""
     bus = TelemetryBus(queue_size=len(results) + 10)
     args = argparse.Namespace(dual_hand=dual_hand)
     clutch = sim_bridge.Clutch()
