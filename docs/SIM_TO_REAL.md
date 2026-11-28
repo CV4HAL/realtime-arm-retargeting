@@ -9,10 +9,22 @@ for both **Linux/macOS** (bash) and **Windows** (PowerShell).
 > suction gripper. See section 7. Speed, workspace and tool load values are still not in this
 > repo or the SDK, so each one below says **how to find it** instead of giving a number.
 
-> **Fix these before the next live run:** (1) `shutdown()` never turns off the gripper; on
-> 28 Oct the suction kept running after exit until reset was pressed. (2) `recover()`
-> re-enables motion on its own every 2 s. (3) No controller-side speed or workspace limits.
-> Until then, only run with someone at the e-stop and section 3 fully ticked.
+> **Safety fixes (CV4HAL-00, Nov 2026):** (1) `shutdown()` now turns the gripper/suction
+> off on every exit; (2) after any robot error the bridge stops sending motion commands and
+> shows `HALTED <code>/<error> - press E then Y`: it never re-enables by itself. To re-enable,
+> press **E**, then **Y** within 3 s, in the video window (the overlay asks for Y after E). That
+> re-enables and resynchronises with the arm's real pose, so it moves on smoothly, without a
+> jump. Two different keys are needed on purpose: a key held down cannot re-enable the arm, and
+> keys pressed before the fault or while the window was frozen do not count. The
+> gripper/suction still follows the index pinch while halted.
+>
+> **Known issue:** if the arm is *paused* (state 3, e.g. from Studio), a pinch change makes the
+> SDK wait until the pause ends, which freezes the video window; on Windows Ctrl+C cannot break
+> that wait. Do not pause the arm from Studio while the bridge runs; use the e-stop. If it
+> happens: end the process (Task Manager), then turn the tool off in Studio.
+>
+> **Still open:** no controller-side speed or workspace limits. Only run with someone at the
+> e-stop and section 3 fully ticked.
 
 ## Command reference
 
@@ -26,6 +38,15 @@ Run all commands from the repository root.
 | Bridge to real arm | `./run.sh sim --ip <lite6-ip>` | `.venv\Scripts\python src\sim_bridge.py --ip <lite6-ip>` |
 | Ping the arm | `ping -c 3 <lite6-ip>` | `ping <lite6-ip>` |
 | Stop simulator | `./run.sh sim-down` | `docker stop uf_software` |
+| Record a session (simulator) | `./run.sh sim --record --tag run3 --operator op-02` | `.venv\Scripts\python src\sim_bridge.py --ip 127.0.0.1 --record --tag run3 --operator op-02` |
+| Replay a video, no robot | `./run.sh sim --dry-run --record --source clips/op.mp4 --realtime` | `.venv\Scripts\python src\sim_bridge.py --dry-run --record --source clips\op.mp4 --realtime` |
+| Vision-loop rate of a session | `./run.sh analyze sessions/<id>` | `.venv\Scripts\python src\analysis\report.py sessions\<id>` |
+
+Recording is optional and observe-only; see [`docs/TELEMETRY.md`](TELEMETRY.md). With `--record`
+the observer opens two extra **read-only** connections to the controller's report ports (30003
+and 30002). If a controller refuses them, use `--observer sdk_callback` (no extra connection,
+5 Hz only). Session folders go to `sessions/` and operator clips to `clips/`; both are
+git-ignored: never commit them.
 
 `run.sh` is a bash script, so it doesn't work in PowerShell. On Windows, call the venv's Python directly.
 
@@ -73,8 +94,8 @@ Pass the arm's IP on the command line. Don't change the default `--ip` in the co
 .venv\Scripts\python src\sim_bridge.py --ip <lite6-ip>
 ```
 
-The IP flows `args.ip` (`sim_bridge.py:337`) -> `RobotLink.__init__` -> `XArmAPI(self.ip)`
-(`sim_bridge.py:158`). Everything else (the Docker container, `./run.sh sim-up`) is only
+The IP flows `args.ip` (`run()`) -> `RobotLink.__init__` -> `XArmAPI(self.ip)`
+(`RobotLink.connect()`). Everything else (the Docker container, `./run.sh sim-up`) is only
 for the simulator.
 
 Other places in the code marked with `# SIM-TO-REAL:` (comments only, nothing to change
@@ -82,13 +103,13 @@ yet, but each matters on the real arm):
 
 | Line | Why it matters |
 |---|---|
-| `sim_bridge.py:156` | `XArmAPI(self.ip)` opens a connection to the physical controller. |
-| `sim_bridge.py:166` | `prepare()` enables motors. Add reduced mode / speed / boundary limits here (see section 3). |
-| `sim_bridge.py:179` | `go_home()` moves the arm right after connecting, at `HOME_SPEED_DEG_S`. |
-| `sim_bridge.py:188` | `start_servo()` enters servo mode (`set_mode(1)`); step limits are `MAX_STEP_MM` / `MAX_ANGLE_STEP_DEG`. |
-| `sim_bridge.py:224` | `set_servo_cartesian(...)` is the call that moves the arm. |
-| `sim_bridge.py:239` | `recover()` auto-clears errors and re-enables motion. |
-| `sim_bridge.py:254` | `shutdown()` uses `set_state(4)`; it does not replace the physical e-stop.  It never stops the gripper, which is why the suction stayed on on 28 Oct.|
+| `RobotLink.connect()` | `XArmAPI(self.ip)` opens a connection to the physical controller. |
+| `RobotLink.prepare()` | Enables motors. Add reduced mode / speed / boundary limits here (see section 3). |
+| `RobotLink.go_home()` | Moves the arm right after connecting, at `HOME_SPEED_DEG_S`. |
+| `RobotLink.start_servo()` | Enters servo mode (`set_mode(1)`); step limits are `MAX_STEP_MM` / `MAX_ANGLE_STEP_DEG`. |
+| `RobotLink.servo_loop()` | `set_servo_cartesian(...)` is the call that moves the arm; on any error it stops sending and the link is HALTED. |
+| `RobotLink.recover()` | Manual re-enable, only after the operator presses E: clears the error, re-enables motion and resyncs the command to the real pose. |
+| `RobotLink.shutdown()` | Turns the gripper/suction off (`stop_lite6_gripper(sync=False)`), then `set_state(4)`. It does not replace the physical e-stop. |
 
 Other references to `127.0.0.1` that are documentation only: `run.sh:45` (help text),
 `README.md:67`, and `SIMULATOR.md`.
@@ -124,7 +145,9 @@ Tick every item before the first real run.
       uses mode 0 / state 0 to home, then mode 1 / state 0 to servo.
 - [ ] End effector: set it and the TCP payload in Studio to match what's mounted (suction on
       28 Oct, pincher planned next). The index pinch fires the gripper, with about a 5 s delay.
-      Know how to turn it off in Studio and where the reset button is.
+      Know how to turn it off in Studio and where the reset button is. The bridge turns the tool
+      off when it exits, so **anything the gripper or suction is holding is released on exit**:
+      put it down before pressing `q`.
 
 - [ ] Tool load / collision sensitivity: the bridge does not set them. Weigh the real tool and
       call `set_tcp_load(weight_kg, [x_mm, y_mm, z_mm])`; `set_collision_sensitivity(value)` takes
@@ -145,10 +168,16 @@ Tick every item before the first real run.
 6. Face the webcam squarely and move your **whole arm** in slow, large sweeps (the arm follows
 shoulder-to-wrist, not your hand). Don't pinch unless you mean to: pinches lock axes and fire
 the gripper. Watch the overlay status; anything other than
-   `SERVO` (for example `ERROR <code>/<code>`) means stop and investigate.
+   `SERVO` (for example `HALTED <code>/<code> - press E then Y`) means stop and investigate.
+   After an error the arm stays still until someone presses E then Y in the video window.
+   Before pressing them: read the error, release the e-stop if it was pressed, and have the
+   operator in a neutral posture. The arm then moves from where it is towards the operator at the normal
+   step limit.
 7. Increase speed and range gradually across sessions, never within the same run.
-8. End with `q` or `Esc` in the video window; `shutdown()` stops the arm and disconnects.
-9. Check the gripper or suction has stopped. If not, turn it off in Studio or press reset.
+8. End with `q` or `Esc` in the video window; `shutdown()` turns the tool off, stops the arm and
+   disconnects.
+9. Check the gripper or suction has stopped. It should; if not, turn it off in Studio or press
+   reset, and report it.
 
 ## 5. Going back to the simulator
 
@@ -169,10 +198,15 @@ the gripper. Watch the overlay status; anything other than
 | Arm freezes along one direction | A pinch is locking an axis. Relax the right hand. |
 | Shaky forward/back motion | MediaPipe depth is noisy. Face the camera, improve front lighting, try `EMA_ALPHA` 0.15. |
 | Wrong direction or big wrist twists | Arm folded or near reach limit. Use more space; try `--swap-hands` if L/R is reversed. |
-| Suction keeps running after exit | Known `shutdown()` bug. Turn it off in Studio or press reset. |
-| Overlay shows `ERROR <code>/<code>` | Read the code in UFACTORY Studio or with `arm.get_err_warn_code(show=True)` and consult the UFACTORY manual. `recover()` retries every `RECOVERY_COOLDOWN_S` = 2 s; stop the run if it keeps failing. |
+| Suction keeps running after exit | Should not happen since CV4HAL-00. Turn it off in Studio or press reset, and check the console for a `[safety] stop_lite6_gripper` message. |
+| Overlay shows `HALTED <code>/<code> - press E then Y` | The arm reported an error and the bridge stopped sending commands. Read the code in UFACTORY Studio or with `arm.get_err_warn_code(show=True)` and consult the UFACTORY manual. Fix the cause, then press E, then Y. Nothing retries automatically. |
+| Overlay shows `HALTED ... - press Y to confirm` | E was read; press Y within 3 s to re-enable, or wait and the prompt goes back to E then Y. |
+| Overlay shows `HALTED - re-enabling...` | Y was read and the bridge is talking to the controller. Keys are ignored until it finishes. |
+| Overlay shows `HALTED re-enable failed (<error>) - press E then Y` | Re-enabling did not leave the arm ready: the error is still there, or the arm is still stopped (e-stop pressed) or paused. The console shows the codes. Fix it in Studio, wait until the message is on screen, and press E then Y again, or quit and restart. |
+| Overlay shows `SERVO THREAD STOPPED - quit and restart` | The servo loop crashed (the console shows why). Nothing is sent to the arm; quit with `q` and restart the bridge. |
 | Arm does not move but no error | Motion not enabled, wrong mode/state, or the e-stop is engaged. Check Studio, then `prepare()` / `start_servo()` order. |
-| Arm stops after a collision or e-stop | Release the e-stop, clear the error in Studio, restart the bridge. Avoid relying on `recover()` for this. |
+| Arm stops after a collision or e-stop | Expected: the bridge is HALTED. Release the e-stop, check the cell, put the operator in a neutral posture, then press E and Y. |
+| Console says `E ignored` or `Y ignored` | E came before HALTED (or the last `re-enable failed`) had been on screen for half a second, or Y came without E (or more than 3 s after it). It is printed once per key, even if held. Press E, then Y. |
 | Jittery or too-fast motion | Lower `MAX_STEP_MM`, `MAX_ANGLE_STEP_DEG` and `EMA_ALPHA`/rate; improve lighting for tracking. |
 | Works in the simulator, differs on the arm | The simulator does not model collisions, payload or controller limits; add the differences you find during the first tests to this table. |
 | `./run.sh` fails on Windows | `run.sh` is bash only. Use the PowerShell commands in the command reference. |

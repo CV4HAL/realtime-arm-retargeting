@@ -17,6 +17,7 @@ Commands:
   sim         CV bridge to the UFACTORY Lite 6 (simulator or real arm)
   sim-up      Start the UFACTORY simulator in Docker
   sim-down    Stop the UFACTORY simulator
+  analyze     Vision-loop rate of a recorded session (docs/TELEMETRY.md)
   test        Run pytest and ruff
 
 Run ./run.sh <command> --help for the flags of a command.
@@ -26,7 +27,19 @@ Examples:
   ./run.sh sim-up
   ./run.sh sim --dry-run
   ./run.sh sim --dual-hand --swap-hands
+  ./run.sh sim --record --tag run3 --operator op-02
+  ./run.sh analyze sessions/20261128-153000Z_run3
   ./run.sh cv --camera 1
+EOF
+}
+
+usage_analyze() {
+  cat <<'EOF'
+Usage: ./run.sh analyze <session-folder> [--json]
+
+  Writes summary.json into the session folder and prints the vision-loop rate
+  (camera delivery, processing, effective loop: mean, SD, p5, p50, p95).
+  --json   print the JSON instead of the table
 EOF
 }
 
@@ -48,6 +61,23 @@ Usage: ./run.sh sim [flags]
   --dual-hand    left hand sets the TCP orientation, closed fist freezes it
   --swap-hands   swap the left and right hand assignment
   --dry-run      track and compute targets without connecting to the robot
+
+Input:
+  --source N|FILE  camera index or video file (overrides --camera)
+  --realtime       video files: play at the file's FPS
+  --loop           video files: restart at the end
+
+Recording (nothing is written without --record; see docs/TELEMETRY.md):
+  --record              write a session folder under --sessions-dir (default sessions/)
+  --consent             the operator gave written consent (stored in session.json)
+  --tag NAME            label appended to the session folder
+  --operator ID         pseudonymous operator id (no real names)
+  --sessions-dir DIR    where session folders go
+  --observer raw_socket|sdk_callback   how controller reports are read
+
+Keys in the video window:
+  q / Esc        quit (the gripper/suction is turned off on exit)
+  e, then y      re-enable the arm after an error (HALTED); y within 3 s of e
 EOF
 }
 
@@ -163,9 +193,19 @@ case "$CMD" in
     ;;
   sim)
     if wants_help "$@"; then usage_sim; exit 0; fi
-    check_flags "--ip --camera --rate" "--dual-hand --swap-hands --dry-run" "$@"
+    check_flags "--ip --camera --rate --source --tag --operator --sessions-dir --observer" \
+      "--dual-hand --swap-hands --dry-run --realtime --loop --record --consent" "$@"
     find_python
     exec "$PYTHON" "$ROOT/src/sim_bridge.py" "$@"
+    ;;
+  analyze)
+    if wants_help "$@"; then usage_analyze; exit 0; fi
+    [[ $# -ge 1 && "$1" != --* ]] || die "analyze needs a session folder. See ./run.sh analyze --help"
+    SESSION="$1"
+    shift
+    check_flags "" "--json" "$@"
+    find_python
+    exec "$PYTHON" "$ROOT/src/analysis/report.py" "$SESSION" "$@"
     ;;
   *)
     echo "run.sh: unknown command '$CMD'" >&2
