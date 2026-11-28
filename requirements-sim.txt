@@ -1,0 +1,4 @@
+# Optional: the MuJoCo physics simulation (explore/mujoco-sim, docs/superpowers/specs/2026-11-28-mujoco-sim-design.md).
+# The bridge, the demo and the default tests do not need it.
+-r requirements.txt
+mujoco==4.0.1
