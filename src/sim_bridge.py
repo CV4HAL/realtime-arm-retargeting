@@ -168,6 +168,8 @@ class RobotLink:
         self.shown_frames = 0
         self.armed_halt_id = -1
         self.armed_at = 0.0
+        self.failed_attempts = 0  # bumped by the servo thread after each failed re-enable
+        self.last_ignored = None
 
     def connect(self):
         from xarm.wrapper import XArmAPI
@@ -240,8 +242,13 @@ class RobotLink:
             print(f"[safety] servo thread stopped: {exc!r}", flush=True)
             raise
 
+    def _halt_view(self):
+        """What the operator is looking at: this halt, after this many failed re-enables. A press
+        only counts for the view it was made on, once that view has been on screen."""
+        return (self.halt_id, self.failed_attempts)
+
     def _halted_status(self):
-        if self.armed_halt_id == self.halt_id and time.perf_counter() - self.armed_at <= REENABLE_CONFIRM_S:
+        if self.armed_halt_id == self._halt_view() and time.perf_counter() - self.armed_at <= REENABLE_CONFIRM_S:
             return f"HALTED {self.halt_reason} - press Y to confirm"
         prefix = f"HALTED {self.halt_note}" if self.halt_note else f"HALTED {self.halt_reason}"
         return f"{prefix} - press E then Y"
@@ -251,11 +258,19 @@ class RobotLink:
         while not self.stop_event.is_set():
             # Re-enabling runs here, in the servo thread, so the arm is never driven from two threads.
             if self.reenable_event.is_set():
-                self.reenable_event.clear()
                 # Only a confirmation made for this very halt counts (Bug 2): a request left over
                 # from an earlier halt is ignored.
-                if (self.halted and self.reenable_halt_id == self.halt_id
-                        and not self.stop_event.is_set() and self.recover()):
+                ok = False
+                if self.halted and self.reenable_halt_id == self.halt_id and not self.stop_event.is_set():
+                    self.status = "HALTED - re-enabling..."
+                    ok = self.recover()
+                    if not ok:
+                        # The failure must be on screen before another E then Y can count.
+                        self.failed_attempts += 1
+                # Cleared only now: keys pressed while the attempt ran were ignored, so a second
+                # E then Y cannot start another attempt the moment this one fails.
+                self.reenable_event.clear()
+                if ok:
                     self.halted = False
                     self.halt_note = ""
                     self.status = "SERVO"
@@ -309,10 +324,12 @@ class RobotLink:
             self.shown_halt_id = -1
             self.armed_halt_id = -1
             return
-        halt = self.halt_id
-        if self.shown_halt_id != halt:
-            # First frame drawn after this halt: start counting from here, forget older presses.
-            self.shown_halt_id = halt
+        if self.reenable_event.is_set():
+            return  # a re-enable is requested or running: no key counts until it has finished
+        view = self._halt_view()
+        if self.shown_halt_id != view:
+            # First frame drawn for this halt (or this failure): count from here, forget presses.
+            self.shown_halt_id = view
             self.shown_since = now
             self.shown_frames = 0
             self.armed_halt_id = -1
@@ -320,19 +337,26 @@ class RobotLink:
         shown = self.shown_frames > REENABLE_SHOWN_FRAMES and now - self.shown_since >= REENABLE_SHOWN_S
         if key in (ord("e"), ord("E")):
             if shown:
-                self.armed_halt_id = halt
+                self.armed_halt_id = view
                 self.armed_at = now
+                self.last_ignored = None
             else:
-                print("[safety] E ignored: wait until HALTED has been on screen, then press E",
-                      flush=True)
+                self._ignored(key, view, "E ignored: wait until HALTED has been on screen, then press E")
         elif key in (ord("y"), ord("Y")):
-            if self.armed_halt_id == halt and now - self.armed_at <= REENABLE_CONFIRM_S:
+            if self.armed_halt_id == view and now - self.armed_at <= REENABLE_CONFIRM_S:
                 self.armed_halt_id = -1
-                self.reenable_halt_id = halt
+                self.last_ignored = None
+                self.reenable_halt_id = view[0]
                 self.reenable_event.set()
             else:
-                print("[safety] Y ignored: press E first, then Y within "
-                      f"{REENABLE_CONFIRM_S:.0f} s", flush=True)
+                self._ignored(key, view, "Y ignored: press E first, then Y within "
+                              f"{REENABLE_CONFIRM_S:.0f} s")
+
+    def _ignored(self, key, view, message):
+        # A held key repeats on every frame: say it once, not 30 times a second.
+        if self.last_ignored != (key, view):
+            self.last_ignored = (key, view)
+            print(f"[safety] {message}", flush=True)
 
     def recover(self):
         """Manual re-enable, run by the servo thread after the operator pressed E then Y.
@@ -426,6 +450,9 @@ class RobotLink:
                 self._attempt("set_state(4) again", lambda: self.arm.set_state(4), errors)
                 self._attempt("set_mode(0) again", lambda: self.arm.set_mode(0), errors)
                 self._attempt("set_state(0) again", lambda: self.arm.set_state(0), errors)
+            if skip_tool and getattr(self.arm, "state", None) != 3:
+                skip_tool = False  # the stop above took the arm out of pause: the tool IO is safe now
+                print("[safety] pause cleared, turning the tool off now", flush=True)
             if not skip_tool:
                 # Again once stopped: on firmware older than 2.4.101 sync=False is ignored and the
                 # first call may have been queued and then cleared by set_state(4).

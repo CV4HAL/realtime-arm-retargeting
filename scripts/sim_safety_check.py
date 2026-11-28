@@ -10,10 +10,15 @@ scripted, moving goal, the way run() drives it from the tracking.
 (ii)  a second XArmAPI connection calls emergency_stop()
 (iii) the link goes HALTED and, for 5 s, the reported pose moves at most 0.5 mm while the goal
       keeps moving (no automatic recovery, no drift)
-(iv)  E then Y (as run() reports them, one key per rendered frame): the link re-enables, the first command is within 8 mm of the real pose,
-      and over the first second no two consecutive reported poses (the controller's own 100 Hz
-      report stream, port 30003) are more than 8 mm apart. The same figure is measured during
-      normal servoing in (i) as a baseline.
+(iv)  E then Y (as run() reports them, one key per rendered frame): the link re-enables, the
+      first command is within 8 mm of the real pose, no command step is over 8 mm, and the first
+      second after re-enabling holds no catch-up burst (at most SERVO_RATE_HZ + 2 commands).
+      The largest step between consecutive reported poses (the controller's 100 Hz stream, port
+      30003) is printed for information only: the simulator alone shows steps of 8.3 and 20.5 mm
+      during normal saturated servoing with every command <= 8 mm (host load bunches commands
+      and reports), so it cannot judge the bridge. Re-enabling the simulator takes less than one
+      period, so the script makes recover() take RECOVER_DELAY_S longer, as on a real controller;
+      otherwise a catch-up burst could not show here.
 (v)   shutdown() leaves tool outputs 0 and 1 at 0, read from the second connection. The SDK skips
       tool IO for simulation robots, so this script turns that check off on its own connections
       (product code untouched). If the simulator still does not expose the outputs, (v) is
@@ -42,6 +47,7 @@ PERIOD_S = 1.0 / sim_bridge.SERVO_RATE_HZ
 # reports are fp32). Measured differences are ~1e-5 mm; anything above 0.01 mm is real motion.
 RESOLUTION_MM = 0.01
 LIMIT_MM = sim_bridge.MAX_STEP_MM + RESOLUTION_MM
+RECOVER_DELAY_S = 0.25  # ~7 periods
 
 
 class GoalMover(threading.Thread):
@@ -145,7 +151,7 @@ def main():
         baseline = max_consecutive_step(reports.between(t_i, time.perf_counter()))
         result["i_servo"] = {"status": link.status, "reported_travel_mm": round(travel, 2),
                              "commands": len(commands),
-                             "baseline_max_consecutive_report_step_mm":
+                             "info_max_consecutive_report_step_mm":
                                  None if baseline is None else round(baseline, 3),
                              "pass": link.status == "SERVO" and travel > 5 and len(commands) > 60}
 
@@ -171,6 +177,13 @@ def main():
         # (iv) manual re-enable, no jump
         _, before = monitor.get_position()
         before = np.asarray(before[:3], dtype=float)
+        real_recover = link.recover
+
+        def slow_recover():  # script-side, product code untouched
+            time.sleep(RECOVER_DELAY_S)
+            return real_recover()
+
+        link.recover = slow_recover
         t_req = time.perf_counter()
         press_e_then_y(link)
         reenabled = wait_for(lambda: not link.halted, 3.0)
@@ -181,16 +194,20 @@ def main():
         steps = [float(np.linalg.norm(b - a)) for a, b in zip(cmds, cmds[1:])]
         jump_first = None if first_cmd is None else float(np.linalg.norm(first_cmd - before))
         worst = max_consecutive_step(after)
+        times = [t for t, _ in commands[sent_before:]]
+        first_second = [t for t in times if times and t <= times[0] + 1.0]
+        burst_ok = bool(times) and len(first_second) <= sim_bridge.SERVO_RATE_HZ + 2
         result["iv_reenable"] = {
             "reenabled": reenabled, "status": link.status, "monitor_state": monitor.state,
             "first_command_to_real_pose_mm": None if jump_first is None else round(jump_first, 4),
             "max_command_step_mm": round(max(steps), 4) if steps else None,
-            "max_consecutive_report_step_mm": None if worst is None else round(worst, 4),
+            "commands_in_first_second": len(first_second),
+            "max_burst_commands": sim_bridge.SERVO_RATE_HZ + 2,
+            "info_max_consecutive_report_step_mm": None if worst is None else round(worst, 4),
             "reports_in_first_second": len(after),
             "limit_mm": LIMIT_MM,
             "pass": bool(reenabled and jump_first is not None and jump_first <= LIMIT_MM
-                         and worst is not None and worst <= LIMIT_MM
-                         and all(s <= LIMIT_MM for s in steps)),
+                         and steps and all(s <= LIMIT_MM for s in steps) and burst_ok),
         }
 
         # (v) tool outputs after shutdown

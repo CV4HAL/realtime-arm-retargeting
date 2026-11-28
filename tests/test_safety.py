@@ -323,6 +323,43 @@ def test_second_attempt_after_a_failure_can_succeed(monkeypatch):
     assert len(servo_poses(arm)) > 4
 
 
+def test_keys_during_a_slow_reenable_cannot_chain_a_second_attempt(monkeypatch):
+    """Review M1: E then Y pressed again while a failing re-enable is still talking to the
+    controller must not start a second attempt the moment the first one fails."""
+    arm = FakeArm(errors={3: (1, 31)}, sticky_error=True)
+    link, clock = make_link(monkeypatch, arm)
+    seen = {}
+
+    def during(name):
+        if name == "motion_enable":  # the vision thread keeps drawing while recover() runs
+            seen.setdefault("status", link.status)
+            clock.now += 0.6
+            link.request_reenable(E)
+            clock.now += 0.1
+            link.request_reenable(Y)
+
+    arm.on_call = during
+    run_ticks(link, clock, 200, keys(link, {30: E, 33: Y}, 200))
+    assert seen["status"] == "HALTED - re-enabling..."
+    assert arm.names().count("clean_error") == 1
+    assert link.halted and link.status.startswith("HALTED re-enable failed")
+
+
+def test_after_a_failed_reenable_the_failure_must_be_seen_first(monkeypatch):
+    arm = FakeArm(errors={3: (1, 31)}, sticky_error=True)
+    link, clock = make_link(monkeypatch, arm)
+    # failure at tick 33; E at 35 is too soon to have read "re-enable failed"
+    run_ticks(link, clock, 120, keys(link, {30: E, 33: Y, 35: E, 37: Y}, 120))
+    assert arm.names().count("clean_error") == 1
+
+
+def test_a_held_key_is_reported_once(monkeypatch, capsys):
+    arm = FakeArm(errors={3: (1, 31)})
+    link, clock = make_link(monkeypatch, arm)
+    run_ticks(link, clock, 120, keys(link, {Y: range(10, 100)}, 120))
+    assert capsys.readouterr().out.count("Y ignored") == 1
+
+
 def test_a_warning_from_clean_error_is_not_fatal(monkeypatch):
     arm = FakeArm(errors={3: (1, 31)}, fail={"clean_error": 2})
     link, clock = make_link(monkeypatch, arm)
@@ -448,6 +485,23 @@ def test_shutdown_when_paused_stops_first_so_the_tool_off_cannot_block(monkeypat
     link.shutdown()
     assert arm.names() == ["set_state", *SHUTDOWN]
     assert arm.calls[0][1] == (4,)
+
+
+def test_shutdown_turns_the_tool_off_if_the_pause_clears_later(monkeypatch, capsys):
+    """Review L1: the first stop did not clear the pause, a later one did: the tool still goes off."""
+    arm = FakeArm(stuck_paused=True)
+    arm.state = 3
+    original = arm.set_mode
+
+    def release(mode):
+        arm.stuck_paused = False
+        return original(mode)
+
+    arm.set_mode = release
+    link, _ = make_link(monkeypatch, arm)
+    link.shutdown()
+    assert arm.names().count("stop_lite6_gripper") == 1
+    assert "pause cleared" in capsys.readouterr().out
 
 
 def test_shutdown_when_the_pause_cannot_be_cleared_skips_the_tool_instead_of_hanging(monkeypatch, capsys):

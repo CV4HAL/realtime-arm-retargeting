@@ -192,11 +192,12 @@ the gripper. Watch the overlay status; anything other than
 | Suction keeps running after exit | Should not happen since CV4HAL-00. Turn it off in Studio or press reset, and check the console for a `[safety] stop_lite6_gripper` message. |
 | Overlay shows `HALTED <code>/<code> - press E then Y` | The arm reported an error and the bridge stopped sending commands. Read the code in UFACTORY Studio or with `arm.get_err_warn_code(show=True)` and consult the UFACTORY manual. Fix the cause, then press E, then Y. Nothing retries automatically. |
 | Overlay shows `HALTED ... - press Y to confirm` | E was read; press Y within 3 s to re-enable, or wait and the prompt goes back to E then Y. |
-| Overlay shows `HALTED re-enable failed (<error>) - press E then Y` | Re-enabling did not leave the arm ready: the error is still there, or the arm is still stopped (e-stop pressed) or paused. The console shows the codes. Fix it in Studio and press E then Y again, or quit and restart. |
+| Overlay shows `HALTED - re-enabling...` | Y was read and the bridge is talking to the controller. Keys are ignored until it finishes. |
+| Overlay shows `HALTED re-enable failed (<error>) - press E then Y` | Re-enabling did not leave the arm ready: the error is still there, or the arm is still stopped (e-stop pressed) or paused. The console shows the codes. Fix it in Studio, wait until the message is on screen, and press E then Y again, or quit and restart. |
 | Overlay shows `SERVO THREAD STOPPED - quit and restart` | The servo loop crashed (the console shows why). Nothing is sent to the arm; quit with `q` and restart the bridge. |
 | Arm does not move but no error | Motion not enabled, wrong mode/state, or the e-stop is engaged. Check Studio, then `prepare()` / `start_servo()` order. |
 | Arm stops after a collision or e-stop | Expected: the bridge is HALTED. Release the e-stop, check the cell, put the operator in a neutral posture, then press E and Y. |
-| Console says `E ignored` or `Y ignored` | E came before HALTED had been on screen for half a second, or Y came without E (or more than 3 s after it). Press E, then Y. |
+| Console says `E ignored` or `Y ignored` | E came before HALTED (or the last `re-enable failed`) had been on screen for half a second, or Y came without E (or more than 3 s after it). It is printed once per key, even if held. Press E, then Y. |
 | Jittery or too-fast motion | Lower `MAX_STEP_MM`, `MAX_ANGLE_STEP_DEG` and `EMA_ALPHA`/rate; improve lighting for tracking. |
 | Works in the simulator, differs on the arm | The simulator does not model collisions, payload or controller limits; add the differences you find during the first tests to this table. |
 | `./run.sh` fails on Windows | `run.sh` is bash only. Use the PowerShell commands in the command reference. |
