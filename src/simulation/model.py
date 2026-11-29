@@ -59,6 +59,15 @@ def _arm_spec(tool, calibrate):
     for body in spec.bodies:
         if body.name.startswith(("link", "gripper", "vacuum", "suction")):
             body.gravcomp = 1.0
+    if tool == "gripper":
+        # Menagerie's finger contacts are very soft (solimp width 10 mm): a 30 mm part gets
+        # squeezed through and slips. Stiffer, with torsional friction, it holds.
+        for geom in spec.geoms:
+            if geom.name.startswith(("gripper_left_finger", "gripper_right_finger")):
+                geom.solimp = [0.95, 0.99, 0.001, 0.5, 2.0]
+                geom.solref = [0.004, 1.0]
+                geom.condim = 4
+                geom.friction = [1.5, 0.02, 0.0001]
     if tool == "suction":
         _add_suction(spec)
     elif tool == "none":

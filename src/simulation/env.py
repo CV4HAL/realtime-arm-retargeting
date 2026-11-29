@@ -48,7 +48,10 @@ class Lite6PickEnv:
         for call in (arm.clean_error, arm.clean_warn, lambda: arm.motion_enable(enable=True),
                      lambda: arm.set_mode(1), lambda: arm.set_state(0)):
             call()
-        arm.stop_lite6_gripper()
+        if arm.sm.tool == "gripper":
+            arm.open_lite6_gripper()   # the fingers start closed (22 mm), narrower than the part
+        else:
+            arm.stop_lite6_gripper()
         self.target_mm = BOX_CENTER_MM.copy()
         self.tool_on = False
         self._t0 = arm.sim_time_s
