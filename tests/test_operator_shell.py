@@ -54,17 +54,21 @@ def test_red_means_alarm_and_nothing_else():
 
 
 def test_render_is_cheap():
-    times = {}
+    """The median is the render's own cost (p50 2-6 ms on the lab laptop); the p95 bound only
+    catches a real blow-up, since a busy host's scheduler pauses land in the tail."""
+    medians, tails = {}, {}
     for view in sh.VIEWS:
         shell, image, live = demo("ok", view)
         shell.render(image, live)
         samples = []
-        for _ in range(30):
+        for _ in range(60):
             t0 = time.perf_counter()
             shell.render(image, live)
             samples.append((time.perf_counter() - t0) * 1000)
-        times[view] = statistics.quantiles(samples, n=20)[18]
-    assert max(times.values()) < 15.0, times  # p95 ~2-6 ms on the lab laptop; CI is slower
+        medians[view] = statistics.median(samples)
+        tails[view] = statistics.quantiles(samples, n=20)[18]
+    assert max(medians.values()) < 10.0, medians
+    assert max(tails.values()) < 40.0, tails
 
 
 def test_view_keys_and_toggles():

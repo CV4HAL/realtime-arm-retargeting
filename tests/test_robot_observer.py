@@ -225,6 +225,17 @@ def test_sdk_callback_backend_is_read_only():
     assert "C31 Collision Caused Abnormal Current" in errors[0].detail_json
 
 
+SIM_HANDLE_CALLS = {"reset", "emergency_stop"}
+
+
+def _sim_handle_call(func):
+    """`self.sim.reset()` / `self.sim.emergency_stop()` in the shell act on the MuJoCo
+    simulation's SimHandle (--sim only), never on a robot: the one allowed exception."""
+    target = func.value
+    return (func.attr in SIM_HANDLE_CALLS and isinstance(target, ast.Attribute)
+            and target.attr == "sim")
+
+
 def test_telemetry_source_never_calls_robot_writes():
     """Static guarantee: no telemetry, UI or analysis module calls a controller write."""
     # get_* too: those are commands on the controller's command port, which shares a lock with
@@ -242,7 +253,7 @@ def test_telemetry_source_never_calls_robot_writes():
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                    if node.func.attr in writes:
+                    if node.func.attr in writes and not _sim_handle_call(node.func):
                         offenders.append(f"{path.name}:{node.lineno} {node.func.attr}")
     assert offenders == []
 

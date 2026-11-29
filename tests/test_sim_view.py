@@ -4,7 +4,6 @@ import time
 import numpy as np
 import pytest
 
-from ui import shell as sh
 from ui import theme as T
 from ui.demo import demo
 
