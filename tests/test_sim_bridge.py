@@ -17,7 +17,10 @@ def test_importing_the_bridge_does_not_import_mujoco():
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
-def test_sim_rejects_dry_run_and_ip(capsys):
+def test_sim_rejects_dry_run_and_ip(monkeypatch, capsys):
+    import simulation
+
+    monkeypatch.setattr(simulation, "is_available", lambda: True)  # flag parsing only; CI has no mujoco
     with pytest.raises(SystemExit):
         sim_bridge.parse_args(["--sim", "mujoco", "--dry-run"])
     with pytest.raises(SystemExit):
