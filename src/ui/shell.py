@@ -87,7 +87,7 @@ def _rate_hz(stamps_ns, window_s=2.0):
 class OperatorShell:
     def __init__(self, bus, robot=None, telemetry=None, source_info=None, ip=None, dry_run=False,
                  dual_hand=False, console=None, box_center=(250.0, 0.0, 200.0),
-                 box_half=(100.0, 150.0, 100.0), window_name=None):
+                 box_half=(100.0, 150.0, 100.0), window_name=None, sim=None):
         self.bus = bus
         self.robot = robot
         self.telemetry = telemetry
@@ -99,6 +99,8 @@ class OperatorShell:
         self.box_center = np.asarray(box_center, float)
         self.box_half = np.asarray(box_half, float)
         self.window_name = window_name
+        self.sim = sim            # simulation.render.SimHandle with --sim, else None
+        self.last_texts = []
         self.view = "OPERATE"
         self.overlay = True
         self.trail = True
@@ -113,16 +115,23 @@ class OperatorShell:
         self._canvas = np.empty((H, W, 3), np.uint8)
         self._desk = np.full((H, W, 3), T.DESK, np.uint8)
 
+    @property
+    def views(self):
+        return VIEWS + ("SIM",) if self.sim is not None else VIEWS
+
     # -- input ------------------------------------------------------------------------------
     def handle_key(self, key):
         """Returns True if the shell used the key. Never uses the safety or quit keys."""
         if key is None or key < 0 or key == 255 or key in RESERVED_KEYS:
             return False
         ch = chr(key).lower() if key < 128 else ""
-        if ch in "12345" and ch:
-            self.view = VIEWS[int(ch) - 1]
+        views = self.views
+        if ch.isdigit() and 1 <= int(ch) <= len(views):
+            self.view = views[int(ch) - 1]
         elif key == 9:  # Tab
-            self.view = VIEWS[(VIEWS.index(self.view) + 1) % len(VIEWS)]
+            self.view = views[(views.index(self.view) + 1) % len(views)] if self.view in views else views[0]
+        elif ch in ("r", "x") and self.view == "SIM" and self.sim is not None:
+            self._sim_key(ch)
         elif ch == "s":
             self.overlay = not self.overlay
         elif ch == "w":
@@ -134,6 +143,21 @@ class OperatorShell:
         else:
             return False
         return True
+
+    def _sim_key(self, ch):
+        if ch == "x":
+            self.sim.emergency_stop()
+            print("[sim] emergency stop", flush=True)
+            return
+        robot = self.robot
+        servoing = robot is not None and not getattr(robot, "halted", False) and \
+            getattr(robot, "status", "") == "SERVO"
+        if servoing:
+            # resetting the scene under a servoing arm would make it jump
+            print("[sim] R ignored while servoing: stop (X) or wait for HALTED first", flush=True)
+            return
+        self.sim.reset()
+        print("[sim] scene reset", flush=True)
 
     def toggle_fullscreen(self):
         self.fullscreen = not self.fullscreen
@@ -218,6 +242,7 @@ class OperatorShell:
         v1 drawings on it; `live` holds this frame's values (fps, tracking, commanded, ...)."""
         canvas = self._canvas
         np.copyto(canvas, self._desk)
+        wd.record_texts(True)
         self.hits = []
         self._update_event_counts()
         state, level = self._robot_state(live)
@@ -226,6 +251,7 @@ class OperatorShell:
         self._dock(canvas, level)
         if self.help:
             self._help(canvas)
+        self.last_texts = wd.record_texts(False)
         return canvas
 
     # -- chrome -----------------------------------------------------------------------------
@@ -235,7 +261,7 @@ class OperatorShell:
         wd.text(img, "FrED Factory", 16, 28, T.ON_BLUE, 0.62, bold=True)
         wd.text(img, "CV4HAL", 168, 28, T.ON_BLUE_MUTED, 0.5)
         x = 262
-        for i, name in enumerate(VIEWS, 1):
+        for i, name in enumerate(self.views, 1):
             label = f"{i} {name}"
             w = wd.text_width(label, T.S_BODY) + 22
             if name == self.view:
@@ -264,7 +290,9 @@ class OperatorShell:
         else:
             cv2.circle(img, (1330, 21), 6, T.ON_BLUE_MUTED, 1, cv2.LINE_AA)
             wd.text(img, "REC off", 1342, 27, T.ON_BLUE_MUTED)
-        if self.dry_run:
+        if self.sim is not None:
+            target = "SIM MUJOCO"
+        elif self.dry_run:
             target = "NO ROBOT"
         elif self.ip in ("127.0.0.1", "localhost"):
             target = f"SIM {self.ip}"
@@ -620,6 +648,37 @@ class OperatorShell:
         kinds = sorted(self._kind_counts.items(), key=lambda kv: -kv[1])[:12]
         for i, (k, v) in enumerate(kinds):
             wd.row(img, cx, cy + 24 + i * 22, cw, k, str(v), T.ALARM if k in ("halted", "error") else T.INK)
+
+    def _view_sim(self, img, image, live, state, level):
+        x, w = M, 1040
+        cx, cy, cw = wd.panel(img, x, CONTENT_Y, w, CONTENT_B - CONTENT_Y, "SCENE",
+                              "MuJoCo physics   scene camera")
+        frame = self.sim.renderer.frame()
+        if frame is not None:
+            wd.paste_fit(img, frame, x + 1, cy + 1, w - 2, CONTENT_B - cy - 2, bg=T.PANEL_ALT)
+        else:
+            error = getattr(self.sim.renderer, "error", None)
+            msg = f"render unavailable: {error}" if error else "starting the renderer..."
+            wd.text(img, msg[:110], cx, cy + 40, T.WARN if error else T.INK_DIM)
+            wd.text(img, "the simulation and the arm keep running", cx, cy + 64, T.INK_MUTED)
+        x2 = x + w + M
+        w2 = W - x2 - M
+        self._camera(img, image, x2, CONTENT_Y, w2, 24 + 300, "operator")
+        y = CONTENT_Y + 24 + 300 + 8
+        st = self.sim.status()
+        contact = st.get("contact_n") or 0.0
+        cx, cy, cw = wd.panel(img, x2, y, w2, 230, "SIMULATION",
+                              f"{st.get('tool', '')}   seed {st.get('seed')}")
+        rows = [("contact force", f"{contact:.1f} N", T.WARN if contact > 30.0 else T.INK),
+                ("tool", "ON" if st.get("tool_on") else "off", T.INK),
+                ("part in bin", "YES" if st.get("part_in_bin") else "no", T.INK),
+                ("simulated time", f"{st.get('sim_time_s', 0.0):.1f} s", T.INK)]
+        for i, (k, v, c) in enumerate(rows):
+            wd.row(img, cx, cy + 28 + i * 26, cw, k, v, c)
+        wd.text(img, "R  reset the scene (when halted or stopped)", cx, cy + 148, T.INK_MUTED)
+        wd.text(img, "X  emergency stop (practise HALTED, then E, Y)", cx, cy + 172, T.INK_MUTED)
+        y += 238
+        self._system(img, x2, y, w2, CONTENT_B - y, state, level)
 
     def _view_connections(self, img, image, live, state, level):
         x, w = M, 1000

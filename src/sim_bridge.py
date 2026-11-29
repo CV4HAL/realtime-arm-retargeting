@@ -683,7 +683,7 @@ def run(args):
     cap = FrameSource(source_spec, realtime=args.realtime, loop=args.loop)
     tel = None
     robot = None
-    shell = console = None
+    shell = console = sim_renderer = None
     try:
         if not cap.isOpened():
             raise RuntimeError(f"Could not open camera {source_spec}")
@@ -705,6 +705,11 @@ def run(args):
             shell, console = make_shell(args, cap, robot, tel)
         if robot is not None:
             robot.connect()
+        if shell is not None and args.sim:
+            from simulation.render import SceneRenderer, SimHandle
+
+            sim_renderer = SceneRenderer(robot.arm)
+            shell.sim = SimHandle(robot.arm, sim_renderer)
 
         target_filter = TargetFilter(BOX_CENTER_MM)
         target = BOX_CENTER_MM.copy()
@@ -862,6 +867,8 @@ def run(args):
                 if robot is not None:
                     robot.shutdown()
             finally:
+                if sim_renderer is not None:
+                    sim_renderer.close()
                 cap.release()
                 cv2.destroyAllWindows()
         finally:

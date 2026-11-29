@@ -5,7 +5,19 @@ import numpy as np
 from ui import theme as T
 
 
+_recorder = None  # a list while the shell records what it drew (tests read it)
+
+
+def record_texts(enabled):
+    global _recorder
+    out = _recorder
+    _recorder = [] if enabled else None
+    return out or []
+
+
 def text(img, s, x, y, color=T.INK, scale=T.S_BODY, bold=False):
+    if _recorder is not None:
+        _recorder.append(s)
     cv2.putText(img, s, (int(x), int(y)), T.FONT_BOLD if bold else T.FONT, scale, color, 1, cv2.LINE_AA)
 
 
