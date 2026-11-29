@@ -71,9 +71,26 @@ python3.11 -m venv .venv
 ./run.sh pose                           # basic pose tracking
 ./run.sh test                           # pytest + ruff
 ./run.sh sim-down                       # stop the simulator
+
+# Operator shell: views for telemetry, analytics, log and connections (docs/OPERATOR_UI.md)
+./run.sh sim --ui v2
+
+# Physics simulation (optional: pip install -r requirements-sim.txt; docs/SIMULATION.md)
+./run.sh sim --sim mujoco --ui v2
+
+# Recording (optional, observe-only; nothing is written without --record)
+./run.sh sim --record --tag run3 --operator op-02
+./run.sh analyze sessions/<id>          # vision-loop rate of a session
 ```
 
-See [SIMULATOR.md](SIMULATOR.md) for the simulator and bridge details.
+On Windows `run.sh` does not work in PowerShell; call the venv's Python directly, for example
+`.venv\Scripts\python src\sim_bridge.py --record --tag run3` and
+`.venv\Scripts\python src\analysis\report.py sessions\<id>`. The full table is in
+[docs/SIM_TO_REAL.md](docs/SIM_TO_REAL.md#command-reference).
+
+See [SIMULATOR.md](SIMULATOR.md) for the simulator and bridge details, and
+[docs/TELEMETRY.md](docs/TELEMETRY.md) for what a recorded session contains. Session folders go
+to `sessions/`, which is git-ignored: never commit one.
 
 ### Right-hand pinch gestures
 

@@ -216,3 +216,16 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# CV4HAL recorded sessions (may contain data about people; never commit)
+sessions/
+
+# Operator video clips are person data: never commit them (docs/TELEMETRY.md)
+clips/
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# MuJoCo writes its warnings here (the empty-prefix notice of the calibrated model)
+MUJOCO_LOG.TXT
