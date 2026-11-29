@@ -63,6 +63,8 @@ Usage: ./run.sh sim [flags]
   --swap-hands   swap the left and right hand assignment
   --dry-run      track and compute targets without connecting to the robot
   --ui v1|v2     v1: the Expo view (default). v2: the operator shell (docs/OPERATOR_UI.md)
+  --sim mujoco   drive a MuJoCo Lite 6 (optional, docs/SIMULATION.md);
+                 --sim-tool suction|gripper, --sim-seed N
 
 Input:
   --source N|FILE  camera index or video file (overrides --camera)
@@ -195,7 +197,7 @@ case "$CMD" in
     ;;
   sim)
     if wants_help "$@"; then usage_sim; exit 0; fi
-    check_flags "--ip --camera --rate --source --tag --operator --sessions-dir --observer --ui" \
+    check_flags "--ip --camera --rate --source --tag --operator --sessions-dir --observer --ui --sim --sim-tool --sim-seed" \
       "--dual-hand --swap-hands --dry-run --realtime --loop --record --consent" "$@"
     find_python
     exec "$PYTHON" "$ROOT/src/sim_bridge.py" "$@"

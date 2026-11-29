@@ -226,3 +226,6 @@ clips/
 *.avi
 *.mov
 *.mkv
+
+# MuJoCo writes its warnings here (the empty-prefix notice of the calibrated model)
+MUJOCO_LOG.TXT
