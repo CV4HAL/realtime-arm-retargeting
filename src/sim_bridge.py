@@ -683,7 +683,7 @@ def run(args):
     cap = FrameSource(source_spec, realtime=args.realtime, loop=args.loop)
     tel = None
     robot = None
-    shell = console = sim_renderer = None
+    shell = console = sim_renderer = episodes = None
     try:
         if not cap.isOpened():
             raise RuntimeError(f"Could not open camera {source_spec}")
@@ -710,6 +710,13 @@ def run(args):
 
             sim_renderer = SceneRenderer(robot.arm)
             shell.sim = SimHandle(robot.arm, sim_renderer)
+        if args.sim and args.record:
+            from simulation.recorder import HumanEpisodes
+
+            episodes = HumanEpisodes(Path(args.sessions_dir) / "sim", robot, sim_renderer,
+                                     {"tool": args.sim_tool, "orientation_varies": bool(args.dual_hand)})
+            if shell is not None:
+                shell.sim.on_reset.append(episodes.on_reset)
 
         target_filter = TargetFilter(BOX_CENTER_MM)
         target = BOX_CENTER_MM.copy()
@@ -792,6 +799,8 @@ def run(args):
                 if robot is not None:
                     robot.set_gripper(gripper_closed)
                     robot.set_goal(commanded, orientation if args.dual_hand else None)
+                if episodes is not None:
+                    episodes.frame(gripper_closed)
                 if rec is not None:
                     rec.t_goal_set_ns = now_ns()
 
@@ -867,6 +876,8 @@ def run(args):
                 if robot is not None:
                     robot.shutdown()
             finally:
+                if episodes is not None:
+                    episodes.close()
                 if sim_renderer is not None:
                     sim_renderer.close()
                 cap.release()

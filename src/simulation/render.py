@@ -55,9 +55,12 @@ class SimHandle:
     def __init__(self, arm, renderer):
         self.arm = arm
         self.renderer = renderer
+        self.on_reset = []   # callbacks after a reset (e.g. start a new recorded episode)
 
     def reset(self):
         self.arm.reset()
+        for callback in self.on_reset:
+            callback()
 
     def emergency_stop(self):
         self.arm.emergency_stop()

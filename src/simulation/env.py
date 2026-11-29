@@ -31,6 +31,7 @@ class Lite6PickEnv:
             h, w = image_size
             self._renderer = mujoco.Renderer(self.arm.model, h, w)  # raises without OpenGL
         self.target_mm = BOX_CENTER_MM.copy()
+        self.start_target_mm = self.target_mm.copy()
         self.tool_on = False
         self._t0 = 0.0
 
@@ -53,6 +54,7 @@ class Lite6PickEnv:
         else:
             arm.stop_lite6_gripper()
         self.target_mm = BOX_CENTER_MM.copy()
+        self.start_target_mm = self.target_mm.copy()
         self.tool_on = False
         self._t0 = arm.sim_time_s
         return self._obs()

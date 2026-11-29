@@ -38,8 +38,9 @@ def main(argv=None):
 
             recorder = EpisodeRecorder(Path(args.record), {"seed": seed, "tool": args.tool, "source": "oracle",
                                                            "orientation_varies": False})
-        result = run_episode(env, policy, seed, on_step=step_recorder(env, recorder) if recorder else None)
-        path = recorder.close(result["success"]) if recorder else None
+        hook = step_recorder(env, recorder) if recorder is not None else None
+        result = run_episode(env, policy, seed, on_step=hook)
+        path = recorder.close(result["success"]) if recorder is not None else None
         wins += result["success"]
         print(f"seed {seed}: {'success' if result['success'] else 'FAIL'} "
               f"fault {result['fault']} {result['sim_time_s']:.1f} s" + (f" -> {path}" if path else ""))
