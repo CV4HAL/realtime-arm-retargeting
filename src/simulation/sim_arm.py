@@ -192,7 +192,22 @@ class SimArm:
             return self._quiet_since is not None and self.sim_time_s - self._quiet_since >= QUIET_S
 
     def _start_thread(self):
-        raise NotImplementedError("real-time stepping arrives with the bridge integration")
+        self._thread = threading.Thread(target=self._run_realtime, name="sim-physics", daemon=True)
+        self._thread.start()
+
+    def _run_realtime(self):
+        """Step the physics paced to wall time, in 10 ms chunks; never try to catch up more than
+        0.1 s (a stalled host slows the simulation instead of making it jump)."""
+        chunk = max(1, self.physics_hz // 100)
+        dt = chunk / self.physics_hz
+        next_t = time.perf_counter()
+        while not self._stop.is_set():
+            self.step(chunk)
+            next_t += dt
+            now = time.perf_counter()
+            if next_t < now - 0.1:
+                next_t = now
+            time.sleep(max(0.0, next_t - now))
 
     def _wait(self, done, timeout_s=WAIT_TIMEOUT_S):
         """Advance (manual) or sleep (real time) until done() or timeout. True if done."""

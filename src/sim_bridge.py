@@ -146,11 +146,12 @@ def wrap_angle(angles):
 
 
 class RobotLink:
-    def __init__(self, ip, rate_hz, telemetry=None, observer_backend="raw_socket"):
+    def __init__(self, ip, rate_hz, telemetry=None, observer_backend="raw_socket", arm_factory=None):
         # TELEMETRY: `telemetry` only observes. Every hook below takes timestamps or reads state;
         # the values, order and rate of the commands sent to the arm are unchanged.
         self.telemetry = telemetry
         self.observer_backend = observer_backend
+        self.arm_factory = arm_factory  # --sim: builds a SimArm instead of an XArmAPI
         self.tick_idx = 0
         self.ip = ip
         self.period = 1.0 / rate_hz
@@ -188,7 +189,7 @@ class RobotLink:
         self._set_status("CONNECTING")
         # SIM-TO-REAL: no change needed, self.ip comes from --ip. On the real arm this opens a
         # connection to the physical controller, so check the IP twice before running.
-        self.arm = XArmAPI(self.ip)
+        self.arm = self.arm_factory() if self.arm_factory is not None else XArmAPI(self.ip)
         if not self.arm.connected:
             raise ConnectionError(f"Could not connect to the robot at {self.ip}")
         if self.telemetry is not None:
@@ -691,8 +692,15 @@ def run(args):
             from telemetry.session import Telemetry
 
             tel = Telemetry(record=False)  # the shell reads the live bus; nothing is written
-        robot = None if args.dry_run else RobotLink(args.ip, args.rate, telemetry=tel,
-                                                    observer_backend=args.observer)
+        arm_factory = None
+        if args.sim:
+            from simulation.sim_arm import SimArm
+
+            def arm_factory():
+                return SimArm(tool=args.sim_tool, seed=args.sim_seed, realtime=True)
+        robot = None if args.dry_run else RobotLink("mujoco" if args.sim else args.ip, args.rate,
+                                                    telemetry=tel, observer_backend=args.observer,
+                                                    arm_factory=arm_factory)
         if args.ui == "v2":
             shell, console = make_shell(args, cap, robot, tel)
         if robot is not None:
@@ -931,9 +939,29 @@ def parse_args(argv=None):
     parser.add_argument("--ui", choices=("v1", "v2"), default="v1",
                         help="v1: the Expo view (default). v2: the operator shell with views for "
                              "telemetry, analytics, log and connections (docs/OPERATOR_UI.md)")
-    rec.add_argument("--observer", choices=("raw_socket", "sdk_callback"), default="raw_socket",
-                     help="how controller reports are read (docs/TELEMETRY.md)")
-    return parser.parse_args(argv)
+    rec.add_argument("--observer", choices=("raw_socket", "sdk_callback"), default=None,
+                     help="how controller reports are read (docs/TELEMETRY.md); default raw_socket")
+    sim = parser.add_argument_group("physics simulation (optional, docs/SIMULATION.md)")
+    sim.add_argument("--sim", choices=("mujoco",), default=None,
+                     help="drive a MuJoCo Lite 6 instead of a robot or the UFACTORY simulator")
+    sim.add_argument("--sim-tool", choices=("suction", "gripper"), default="suction")
+    sim.add_argument("--sim-seed", type=int, default=0, help="where the part starts")
+    args = parser.parse_args(argv)
+    if args.sim:
+        import simulation
+
+        if not simulation.is_available():
+            parser.error(simulation.INSTALL_HINT)
+        if args.dry_run:
+            parser.error("--sim drives the simulated arm; it cannot be combined with --dry-run")
+        if args.ip != parser.get_default("ip"):
+            parser.error("--sim never connects to a robot; drop --ip")
+        if args.observer == "raw_socket":
+            parser.error("--sim reads reports from the simulated arm: use --observer sdk_callback")
+        args.observer = "sdk_callback"
+    elif args.observer is None:
+        args.observer = "raw_socket"
+    return args
 
 
 if __name__ == "__main__":
