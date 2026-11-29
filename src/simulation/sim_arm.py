@@ -12,6 +12,7 @@ SimArm never opens a socket.
 """
 import threading
 import time
+from collections import deque
 
 import mujoco
 import numpy as np
@@ -50,6 +51,9 @@ class SimArm:
         self.sm = build_model(tool=tool)
         self.model = self.sm.model
         self.model.opt.timestep = 1.0 / physics_hz
+        # MuJoCo would reset the whole state on a non-finite value (arm to zero pose, time to 0)
+        # and count it once; SimArm restores the last finite state itself and latches C29.
+        self.model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_AUTORESET)
         self.physics_hz = int(physics_hz)
         self.report_every = max(1, int(round(physics_hz / report_hz)))
         self.data = mujoco.MjData(self.model)
@@ -68,7 +72,11 @@ class SimArm:
         self._servo_q = None       # joint target from the last servo command
         self._hold_q = None
         self._thread = None
+        self.thread_error = None
         self._stop = threading.Event()
+        # every accepted servo command with the state just before it (human demonstrations)
+        self.command_log = deque(maxlen=4096)
+        self.command_seq = 0
         self.collision_threshold_n = COLLISION_THRESHOLD_N
         self.fault_hold_qpos = None
         self._quiet_since = None
@@ -90,7 +98,9 @@ class SimArm:
         with self.lock:
             for _ in range(int(n)):
                 self._control()
-                self._last_finite = (self.data.qpos.copy(), self.data.act.copy())
+                d = self.data
+                if np.all(np.isfinite(d.qpos)):
+                    self._last_finite = (d.qpos.copy(), d.act.copy(), d.ctrl.copy(), float(d.time))
                 bad_before = self._bad_count()
                 mujoco.mj_step(self.model, self.data)
                 self._step_count += 1
@@ -174,12 +184,15 @@ class SimArm:
         return total / n if n > 1e-9 else None
 
     def _restore_finite(self):
-        qpos, act = getattr(self, "_last_finite", (None, None))
-        if qpos is None:
+        last = getattr(self, "_last_finite", None)
+        if last is None:
             mujoco.mj_resetData(self.model, self.data)
         else:
+            qpos, act, ctrl, t = last
             self.data.qpos[:] = qpos
             self.data.act[:] = act
+            self.data.ctrl[:] = ctrl
+            self.data.time = t
         self.data.qvel[:] = 0.0
         self.data.qacc_warmstart[:] = 0.0
         mujoco.mj_forward(self.model, self.data)
@@ -201,19 +214,26 @@ class SimArm:
         chunk = max(1, self.physics_hz // 100)
         dt = chunk / self.physics_hz
         next_t = time.perf_counter()
-        while not self._stop.is_set():
-            self.step(chunk)
-            next_t += dt
-            now = time.perf_counter()
-            if next_t < now - 0.1:
-                next_t = now
-            time.sleep(max(0.0, next_t - now))
+        try:
+            while not self._stop.is_set():
+                self.step(chunk)
+                next_t += dt
+                now = time.perf_counter()
+                if next_t < now - 0.1:
+                    next_t = now
+                time.sleep(max(0.0, next_t - now))
+        except Exception as exc:  # never die silently with commands still being accepted
+            self.thread_error = repr(exc)
+            print(f"[sim] physics thread stopped: {exc!r}", flush=True)
+            with self.lock:
+                self._fault(ERR_OTHER, rebound=False)
 
     def _wait(self, done, timeout_s=WAIT_TIMEOUT_S):
         """Advance (manual) or sleep (real time) until done() or timeout. True if done."""
         limit = self.sim_time_s + timeout_s
+        wall_limit = time.monotonic() + timeout_s + 1.0   # in case the physics stopped advancing
         while not done():
-            if self.sim_time_s >= limit:
+            if self.sim_time_s >= limit or time.monotonic() > wall_limit:
                 return False
             if self.realtime:
                 time.sleep(0.005)
@@ -285,11 +305,13 @@ class SimArm:
         for _ in range(int(0.1 * self.physics_hz)):
             yield q
 
-    def _blocking(self, path, wait, target_pos_mm=None, target_q=None):
-        with self.lock:
-            self._servo_q = None
-            self._motion = path
-            self.state = STATE_MOVING
+    def _start_motion(self, path):
+        """Caller holds self.lock and has checked _ready_for_motion()."""
+        self._servo_q = None
+        self._motion = path
+        self.state = STATE_MOVING
+
+    def _await(self, wait, target_pos_mm=None, target_q=None):
         if not wait:
             return CODE_OK
 
@@ -349,13 +371,13 @@ class SimArm:
             return CODE_OK
 
     def move_gohome(self, speed=None, mvacc=None, mvtime=None, is_radian=None, wait=False, **kw):
-        code = self._ready_for_motion()
-        if code:
-            return code
         q_home = np.radians(self.sm.home_qpos_deg)
-        with self.lock:
-            path = self._joint_path(q_home, speed or 30.0)
-        return self._blocking(path, wait, target_q=q_home)
+        with self.lock:  # check and start under one lock: a fault in between cannot be undone
+            code = self._ready_for_motion()
+            if code:
+                return code
+            self._start_motion(self._joint_path(q_home, speed or 30.0))
+        return self._await(wait, target_q=q_home)
 
     def get_position(self, is_radian=None):
         with self.lock:
@@ -368,32 +390,49 @@ class SimArm:
     def set_position(self, x=None, y=None, z=None, roll=None, pitch=None, yaw=None, radius=None,
                      speed=None, mvacc=None, mvtime=None, relative=False, is_radian=None,
                      wait=False, **kw):
-        code = self._ready_for_motion()
-        if code:
-            return code
-        _, cur = self.get_position()
-        target = [cur[i] if v is None else float(v) for i, v in enumerate((x, y, z, roll, pitch, yaw))]
-        if is_radian:
-            target[3:] = list(np.degrees(target[3:]))
-        with self.lock:
-            path = self._cartesian_path(target[:3], target[3:], speed or 100.0)
-        return self._blocking(path, wait, target_pos_mm=np.asarray(target[:3]))
+        with self.lock:  # check and start under one lock: a fault in between cannot be undone
+            code = self._ready_for_motion()
+            if code:
+                return code
+            _, cur = self.get_position()
+            target = [cur[i] if v is None else float(v) for i, v in enumerate((x, y, z, roll, pitch, yaw))]
+            if is_radian:
+                target[3:] = list(np.degrees(target[3:]))
+            self._start_motion(self._cartesian_path(target[:3], target[3:], speed or 100.0))
+        return self._await(wait, target_pos_mm=np.asarray(target[:3]))
 
     def set_servo_cartesian(self, mvpose, speed=None, mvacc=None, mvtime=0, is_radian=None,
                             is_tool_coord=False, **kw):
-        code = self._ready_for_motion()
-        if code:
-            return code
         pose = [float(v) for v in mvpose[:6]]
         if is_radian:
             pose[3:] = list(np.degrees(pose[3:]))
-        with self.lock:
+        with self.lock:  # check and accept under one lock: a fault in between cannot be undone
+            code = self._ready_for_motion()
+            if code:
+                return code
+            self._log_command(pose)
             q0 = self._servo_q if self._servo_q is not None else self.data.ctrl[:6].copy()
             result = self._ik(pose[:3], pose[3:], q0)
             self._motion = None
             self._servo_q = result.q_rad   # closest reachable if not converged
             self.state = STATE_MOVING
         return CODE_OK
+
+    def _log_command(self, pose):
+        """Caller holds self.lock. One consistent snapshot: the state before this command."""
+        _, tcp = self.get_position()
+        prev = self.command_log[-1] if self.command_log else None
+        self.command_seq += 1
+        self.command_log.append({
+            "seq": self.command_seq, "t": self.sim_time_s, "pose": list(pose), "tcp": tcp,
+            "prev_pose": prev["pose"] if prev else None, "prev_t": prev["t"] if prev else None,
+            "joints": np.degrees(self._arm_q()), "tool": 1.0 if self.outputs[1] else 0.0,
+            "part_pos": (self.data.xpos[self.sm.part_body] * 1000.0).copy(),
+            "part_quat": self.data.xquat[self.sm.part_body].copy()})
+
+    def commands_since(self, seq):
+        with self.lock:
+            return [c for c in self.command_log if c["seq"] > seq]
 
     def get_err_warn_code(self, show=False, lang="en"):
         return 0, [int(self.error_code), int(self.warn_code)]
@@ -468,6 +507,7 @@ class SimArm:
             self._hold_q = q_home.copy()
             self._motion = None
             self._servo_q = None
+            self.command_log.clear()   # those commands belong to the previous scene
             xy = PART_SPAWN_MM + rng.uniform(-PART_SPAWN_HALF_MM, PART_SPAWN_HALF_MM, 2)
             self._set_part(np.array([xy[0], xy[1], 90.0 + PART_HALF_MM + 1.0]))
             mujoco.mj_forward(self.model, self.data)

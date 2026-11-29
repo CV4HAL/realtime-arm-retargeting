@@ -80,8 +80,15 @@ def step_recorder(env, recorder):
 
 
 class HumanEpisodes:
-    """Teleoperation episodes under --sim --record: an episode starts at connect or at an R
-    reset and ends on success (part in the bin, tool off), on R, or on quit."""
+    """Teleoperation episodes under --sim --record.
+
+    Rows are the servo commands the simulated arm accepted (SimArm.command_log), each with the
+    state just before it: 30 Hz steps of at most 8 mm, the agent's action space. Nothing is
+    recorded while HALTED, so a reset never shows up as a jump. An episode starts at connect or
+    at an R reset (its first row is the first command after it), and ends on success (part in
+    the bin, tool off), on R, or on quit. When the scene renderer works, rows wait for its first
+    frame so every row has a scene image.
+    """
 
     def __init__(self, root, link, renderer=None, meta=None):
         self.root = Path(root)
@@ -90,31 +97,54 @@ class HumanEpisodes:
         self.meta = {"source": "human", **(meta or {})}
         self.recorder = None
         self.saved = []
+        self._seq = link.arm.command_seq
         self.start()
 
     def start(self):
         arm = self.link.arm
-        _, pose = arm.get_position()
+        self._seq = arm.command_seq   # only commands from now on belong to this episode
         self.recorder = EpisodeRecorder(self.root, {**self.meta, "seed": getattr(arm, "seed", None),
-                                                    "start_command": list(pose), "control_hz": None})
+                                                    "start_command": None,
+                                                    "control_hz": 1.0 / self.link.period})
+
+    def _image(self):
+        if self.renderer is None or self.renderer.error is not None:
+            return None, True
+        frame = self.renderer.frame()
+        if frame is None:
+            return None, False   # renderer starting: wait, so the episode has images throughout
+        import cv2
+
+        return cv2.resize(frame, IMAGE_SIZE[::-1], interpolation=cv2.INTER_AREA), True
 
     def frame(self, tool_closed):
         if self.recorder is None:
             return
-        import cv2
-
-        link, arm = self.link, self.link.arm
-        _, tcp = arm.get_position()
-        part, quat = arm.part_pose()
-        orientation = np.asarray(link.orientation, float) + np.asarray(link.orientation_command, float)
-        image = None
-        if self.renderer is not None and self.renderer.frame() is not None:
-            image = cv2.resize(self.renderer.frame(), IMAGE_SIZE[::-1], interpolation=cv2.INTER_AREA)
-        self.recorder.add(arm.sim_time_s, np.degrees(arm._arm_q()), tcp,
-                          [*np.asarray(link.command, float), *orientation], 1.0 if tool_closed else 0.0,
-                          part, quat, image)
+        arm = self.link.arm
+        commands = arm.commands_since(self._seq)
+        image, ready = self._image()
+        if not ready:
+            if commands:
+                self._seq = commands[-1]["seq"]
+            return
+        for c in commands:
+            self._seq = c["seq"]
+            if self.recorder.meta["start_command"] is None:
+                self.recorder.meta["start_command"] = self._start_of(c)
+            self.recorder.add(c["t"], c["joints"], c["tcp"], c["pose"], c["tool"], c["part_pos"],
+                              c["part_quat"], image)
         if not tool_closed and len(self.recorder) > 10 and arm.part_in_bin():
             self._finish(True)
+
+    def _start_of(self, c):
+        """The command this episode's first step moved from. While servoing, the commanded pose
+        leads the measured one by a few steps, so it is the previous command when that was sent
+        in the cycle just before; right after (re)starting the bridge resyncs its command to the
+        measured pose, so then it is the measured TCP."""
+        period = self.link.period
+        if c["prev_pose"] is not None and 0.0 < c["t"] - c["prev_t"] <= 1.5 * period:
+            return list(c["prev_pose"])
+        return list(c["tcp"])
 
     def on_reset(self):
         """Called by the SIM view's R: close what is open, start a new episode."""

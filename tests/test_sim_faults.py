@@ -129,3 +129,85 @@ def test_non_finite_physics_raises_an_error_not_nan_poses():
     code, pose = arm.get_position()
     assert np.all(np.isfinite(pose))
     assert np.linalg.norm(np.array(pose[:3]) - before[:3]) < 1.0
+
+
+# ---- final review fixes ---------------------------------------------------------------------
+
+def _fault_during_the_readiness_check(arm, fault):
+    """Make a fault land right after the command's readiness check, from another thread (like
+    the physics thread latching C31, or the UI thread's X)."""
+    import threading
+
+    original = arm._ready_for_motion
+    holder = {}
+
+    def racy():
+        code = original()
+        def other():
+            with arm.lock:
+                fault()
+        t = threading.Thread(target=other)
+        t.start()
+        t.join(0.2)  # with the check under the lock, the fault waits for the command to finish
+        holder["thread"] = t
+        return code
+
+    arm._ready_for_motion = racy
+    return holder
+
+
+@pytest.mark.parametrize("command", ["servo", "position"])
+@pytest.mark.parametrize("which", ["c31", "x"])
+def test_a_fault_is_never_undone_by_a_command_in_flight(command, which):
+    arm = ready()
+    fault = (lambda: arm._fault(31)) if which == "c31" else (lambda: arm.set_state(4))
+    holder = _fault_during_the_readiness_check(arm, fault)
+    if command == "servo":
+        arm.set_servo_cartesian([250.0, 0.0, 120.0, *DOWN])
+    else:
+        arm.set_position(250.0, 0.0, 120.0, *DOWN, speed=100, wait=False)
+    holder["thread"].join(2.0)
+    _, before = arm.get_position()
+    arm.step(arm.physics_hz // 2)
+    _, after = arm.get_position()
+    assert arm.state == 4, "the stop wins"
+    assert np.linalg.norm(np.array(after[:3]) - before[:3]) < 6.0, "and the arm does not keep moving"
+
+
+def test_unstable_physics_is_caught_every_time_and_time_never_goes_back():
+    arm = ready()
+    times = []
+    for blow_up in range(2):
+        arm.step(100)
+        t_before = arm.sim_time_s
+        with arm.lock:
+            arm.data.qvel[arm.sm.arm_dof_adr[1]] = np.nan
+        arm.step(5)
+        assert arm.error_code == 29 and arm.state == 4, f"blow-up {blow_up + 1}"
+        assert arm.sim_time_s >= t_before, "simulated time never jumps back"
+        _, pose = arm.get_position()
+        assert np.all(np.isfinite(pose)) and pose[2] > 150.0, "the arm stays where it was"
+        times.append(arm.sim_time_s)
+        assert arm.clean_error() == 0 and arm.set_state(0) == 0   # E then Y
+    assert times[1] > times[0]
+
+
+def test_a_dying_physics_thread_latches_an_error_instead_of_hanging():
+    import time
+
+    arm = SimArm(realtime=True)
+    try:
+        def broken():
+            raise RuntimeError("physics bug")
+
+        arm._control = broken
+        deadline = time.monotonic() + 3
+        while arm.error_code == 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert arm.error_code == 29 and arm.state == 4
+        assert not arm._thread.is_alive()
+        t0 = time.monotonic()
+        assert arm._wait(lambda: False, timeout_s=0.5) is False
+        assert time.monotonic() - t0 < 2.0, "waiting has a wall-clock limit too"
+    finally:
+        arm.disconnect()

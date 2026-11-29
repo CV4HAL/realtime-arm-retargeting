@@ -94,7 +94,12 @@ One `.npz` per episode (oracle runs under the folder you choose, human runs unde
   actions reproduces its success (tested).
 - **Privacy:** only the scene camera is stored, never the operator camera.
 
-A human episode runs from connect (or `R`) to success, `R`, or quit.
+**Human episodes.**
+- An episode runs from connect (or `R`) to success, `R`, or quit.
+- One row per servo command the simulated arm accepted (30 Hz), each with the state just before
+  it, so the steps are the agent's (at most 8 mm).
+- Nothing is recorded while HALTED, so a reset never shows up as a jump.
+- When the scene renderer works, recording waits for its first frame, so every row has an image.
 
 ## How close it is to the real arm
 

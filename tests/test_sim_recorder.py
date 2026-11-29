@@ -63,16 +63,46 @@ def test_delta_actions_match_env_action_space(tmp_path):
     assert success, "replaying the recorded actions reproduces the success"
 
 
+class PacedCapture:
+    """FakeCapture at 30 fps of wall time, so the HALTED-on-screen rules see real time."""
+
+    def __init__(self, frames):
+        import fakes
+
+        self.inner = fakes.FakeCapture(frames=frames)
+        self.next = None
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def read(self):
+        import time
+
+        now = time.perf_counter()
+        self.next = now if self.next is None else self.next + 1 / 30
+        if self.next > now:
+            time.sleep(self.next - now)
+        return self.inner.read()
+
+
 def test_human_episode_boundaries(monkeypatch, tmp_path):
+    """X stops the arm, R resets the scene (closing episode 1), E then Y resumes servoing
+    (episode 2 starts with the first command), Q quits (closing episode 2). Rows follow the
+    accepted servo commands, so they are 30 Hz steps of at most 8 mm, like the agent's."""
     import fakes
     import sim_bridge
-    from test_operator_shell import _run_v2  # noqa: F401  (same harness conventions)
 
-    frames = 90
-    keys = iter([-1] * 30 + [ord("6"), ord("x")] + [-1] * 20 + [ord("r")] + [-1] * 36 + [ord("q")])
-    monkeypatch.setattr(sim_bridge.cv2, "VideoCapture", lambda *a, **k: fakes.FakeCapture(frames=frames))
+    keys = {30: ord("6"), 31: ord("x"), 62: ord("r"), 93: ord("e"), 96: ord("y"), 160: ord("q")}
+    frame = {"i": 0}
+
+    def poll():
+        i = frame["i"]
+        frame["i"] += 1
+        return keys.get(i, -1)
+
+    monkeypatch.setattr(sim_bridge.cv2, "VideoCapture", lambda *a, **k: PacedCapture(200))
     monkeypatch.setattr(sim_bridge.cv2, "imshow", lambda *a: None)
-    monkeypatch.setattr(sim_bridge.cv2, "pollKey", lambda: next(keys), raising=False)
+    monkeypatch.setattr(sim_bridge.cv2, "pollKey", poll, raising=False)
     for name in ("destroyAllWindows", "namedWindow", "resizeWindow", "setMouseCallback"):
         monkeypatch.setattr(sim_bridge.cv2, name, lambda *a, **k: None)
     monkeypatch.setattr(sim_bridge.mp_holistic, "Holistic", fakes.FakeHolistic)
@@ -86,10 +116,15 @@ def test_human_episode_boundaries(monkeypatch, tmp_path):
     assert len(files) == 2, files  # one closed by R, one by quit
     for f in files:
         ep = load_episode(f)
-        assert ep["meta"]["source"] == "human" and ep["meta"]["orientation_varies"] is False
+        meta = ep["meta"]
+        assert meta["source"] == "human" and meta["orientation_varies"] is False
+        assert meta["control_hz"] == pytest.approx(30.0)
         assert len(ep["t"]) > 5
+        assert "images" in ep and ep["images"].shape[1:] == (96, 96, 3), "scene images from the first row"
+        steps = delta_actions(ep)[:, :3]
+        assert np.max(np.linalg.norm(steps, axis=1)) <= 8.0 + 1e-6, "agent-sized steps, no jumps"
+        assert np.all(np.diff(ep["t"]) > 0)
         with np.load(f) as raw:
             assert set(raw.files) <= {"t", "joints", "tcp", "command", "tool", "part_pos", "part_quat",
                                       "images", "meta"}, "no operator camera frames"
-        assert "images" not in ep or ep["images"].shape[1:] == (96, 96, 3), "same size the agent sees"
     assert json.loads(json.dumps(load_episode(files[0])["meta"]))["success"] is False
